@@ -1137,6 +1137,7 @@ $script:LauncherManagedFiles = @(
     'update-dsh.ps1',
     'stop-dsh.ps1',
     'README.md',
+    'CHANGELOG.md',
     'CONTRIBUTING.md',
     'LICENSE'
 )

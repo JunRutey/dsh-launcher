@@ -56,8 +56,43 @@ jobs:
           $zip = "dist/dsh-launcher-$ver-src.zip"
           if (-not (Test-Path $zip)) { throw "找不到 $zip" }
 
+          # 从 CHANGELOG.md 抽出本版本的段落作为发布说明。
+          # 抽不到就退回一句通用说明，不至于让 release 失败。
+          $notesFile = "dist/release-notes.md"
+          $notes = ''
+          if (Test-Path 'CHANGELOG.md') {
+            $lines = [System.IO.File]::ReadAllLines('CHANGELOG.md', [System.Text.Encoding]::UTF8)
+            $capture = $false
+            $buf = @()
+            foreach ($line in $lines) {
+              if ($line -match '^##\s') {
+                if ($capture) { break }
+                if ($line -match [regex]::Escape("v$ver")) { $capture = $true; continue }
+              }
+              elseif ($capture) {
+                $buf += $line
+              }
+            }
+            $notes = ($buf -join "`n").Trim()
+          }
+          if ([string]::IsNullOrWhiteSpace($notes)) {
+            $notes = "首次使用请下载 dsh-launcher-$ver-src.zip，解压到 文档\dsh-launcher 后双击 dsh-launcher.cmd。"
+          }
+
+          $footer = @"
+
+---
+
+**首次使用**：下载 `dsh-launcher-$ver-src.zip`，解压到 ``文档\dsh-launcher``，双击 `dsh-launcher.cmd`。
+第一次运行会自动安装 Node.js（如需要）和 DSH 本体，约 600 MB，需要 5～15 分钟。
+
+**已经装过**：菜单里按 ``C`` 即可更新到本版本。
+"@
+          $notes = $notes + $footer
+          Set-Content -Path $notesFile -Value $notes -Encoding UTF8
+
           # 用 gh 创建 release 并上传资产
           gh release create "v$ver" $zip `
             --title "dsh-launcher $ver" `
-            --notes "见 CHANGELOG。首次使用请下载 dsh-launcher-$ver-src.zip，解压到 文档\dsh-launcher 后双击 dsh-launcher.cmd。" `
+            --notes-file $notesFile `
             --verify-tag
