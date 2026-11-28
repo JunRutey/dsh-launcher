@@ -1,0 +1,63 @@
+name: release
+
+# 打 tag 就出包。仓库里不含 runtime，产物只有几十 KB。
+#
+# 发版流程：
+#   1. 改 dsh-common.ps1 里的 Version
+#   2. git commit && git tag v1.0.1 && git push --tags
+#   3. 这个 workflow 自动构建并创建 release
+#
+# 资产名必须是 dsh-launcher-<版本>-src.zip，启动器的自更新靠 *-src.zip 匹配。
+
+on:
+  push:
+    tags:
+      - 'v*'
+  # 允许手动触发，便于在正式打 tag 前先验证打包能过
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read version from dsh-common.ps1
+        id: ver
+        shell: pwsh
+        run: |
+          $text = [System.IO.File]::ReadAllText('dsh-common.ps1', [System.Text.Encoding]::UTF8)
+          $m = [regex]::Match($text, "Version\s*=\s*'([0-9]+\.[0-9]+\.[0-9]+[^']*)'")
+          if (-not $m.Success) { throw "在 dsh-common.ps1 里找不到 Version = 'x.y.z'" }
+          "version=$($m.Groups[1].Value)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Build source package
+        shell: pwsh
+        run: |
+          ./build-release.ps1 -Version '${{ steps.ver.outputs.version }}'
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-launcher-src
+          path: dist/*-src.zip
+
+      - name: Create release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = '${{ steps.ver.outputs.version }}'
+          $zip = "dist/dsh-launcher-$ver-src.zip"
+          if (-not (Test-Path $zip)) { throw "找不到 $zip" }
+
+          # 用 gh 创建 release 并上传资产
+          gh release create "v$ver" $zip `
+            --title "dsh-launcher $ver" `
+            --notes "见 CHANGELOG。首次使用请下载 dsh-launcher-$ver-src.zip，解压到 文档\dsh-launcher 后双击 dsh-launcher.cmd。" `
+            --verify-tag

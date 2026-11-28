@@ -1,0 +1,31 @@
+# ============================================================================
+#  这个仓库只放脚本，不放运行时。
+#
+#  用户首次双击 dsh-launcher.cmd 时，脚本会用 npm 把 DSH 装进 runtime/。
+#  runtime/ 有 60 万文件量级，绝不能进仓库，也不该进 release 资产。
+# ============================================================================
+
+# DSH 本体（npm install --prefix runtime 的产物）
+runtime/
+
+# 运行时状态：每台机器都不一样
+state.json
+workspace/
+logs/
+
+# 自更新留下的备份，属于用户本地数据
+backup/
+
+# Windows 上偶尔会出现的噪声
+Thumbs.db
+desktop.ini
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+*~
+
+# 打包产物（由 build-release.ps1 生成）
+dist/
+*.zip
