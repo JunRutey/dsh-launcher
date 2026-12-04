@@ -58,7 +58,7 @@ $script:DshLauncher = [pscustomobject]@{
     RecommendedHome = $script:RecommendedHome
 
     # 启动器自身的信息（与 DSH 版本无关）。
-    Version = '1.2.0'
+    Version = '1.2.2'
     # 发布仓库。自更新按这里拼 GitHub API 地址。
     RepoOwner = 'JunRutey'
     RepoName = 'dsh-launcher'
@@ -1581,14 +1581,19 @@ function Save-DshInstanceRegistry {
     <#
         写实例登记表，顺便清掉已经不存在的 PID。
         进程被杀后残留的记录会让下次判断出错，所以每次写入都做一次清理。
+
+        注意不能给 $Entries 加 [Parameter(Mandatory)]：Mandatory 对集合类型
+        会拒绝空集合，而「停掉最后一个实例」时传进来的正好是空数组，
+        会抛 "无法将自变量绑定到参数 'Entries'，因为它是空集合"。
+        空数组在这里是合法输入，表示「一条都不剩」。
     #>
-    param([Parameter(Mandatory)][array]$Entries)
+    param([array]$Entries = @())
 
     $path = Get-DshInstanceRegistryPath
     $listening = Get-ListeningMap
 
     $alive = @()
-    foreach ($e in $Entries) {
+    foreach ($e in @($Entries)) {
         if (-not $e) { continue }
         $pid_ = 0
         if ($e.PSObject.Properties.Name -contains 'ProcessId') { $pid_ = [int]$e.ProcessId }
@@ -1667,6 +1672,9 @@ function Unregister-DshInstance {
     #>
     param([Parameter(Mandatory)][int]$ProcessId)
 
+    # 移除后可能一条都不剩，$entries 会是空数组。
+    # Save-DshInstanceRegistry 的参数已不是 Mandatory，接受空数组
+    # （语义是「一条都不剩」，会删掉登记文件）。
     $entries = @(Get-DshInstanceRegistry | Where-Object { $_.ProcessId -ne $ProcessId })
     Save-DshInstanceRegistry -Entries $entries
 }
@@ -1858,7 +1866,9 @@ function Stop-DshProcess {
     }
 
     # 从登记表里移除，避免残留记录影响下次判断。
-    Unregister-DshInstance -ProcessId $ProcessId
+    # 这一步失败不能影响「停止成功」的判定——进程已经停了，登记表只是
+    # 辅助信息，下次写入时会自然清理掉。
+    try { Unregister-DshInstance -ProcessId $ProcessId } catch { }
 
     # 等进程真正消失。
     # 判据同样不用 Get-Process（受限环境下对活进程也可能返回空），
@@ -2316,6 +2326,20 @@ function Select-LauncherHome {
     }
 }
 
+function Get-DesktopShortcutName {
+    <#
+        快捷方式名字。
+
+        主目录（dsh-launcher）用「DSH 工具箱」；实例目录（-a…-z）带后缀，
+        否则多开时几个目录会抢同一个 .lnk，最后一个覆盖前面所有的。
+    #>
+    $leaf = Split-Path $script:DshLauncher.Home -Leaf
+    if ($leaf -match '^dsh-launcher-([a-z])$') {
+        return "$($script:DshLauncher.ShortcutName) ($($Matches[1]))"
+    }
+    return $script:DshLauncher.ShortcutName
+}
+
 function Get-DesktopShortcutPath {
     <#
         桌面路径必须用 GetFolderPath 取，不能用 $env:USERPROFILE\Desktop 拼。
@@ -2323,7 +2347,8 @@ function Get-DesktopShortcutPath {
         拼出来的路径在用户眼里根本不存在。
     #>
     $desktop = [Environment]::GetFolderPath('Desktop')
-    return (Join-Path $desktop ($script:DshLauncher.ShortcutName + '.lnk'))
+    if ([string]::IsNullOrWhiteSpace($desktop)) { return '' }
+    return (Join-Path $desktop ((Get-DesktopShortcutName) + '.lnk'))
 }
 
 function Test-SamePath {
@@ -2334,8 +2359,20 @@ function Test-SamePath {
 
 function Ensure-DesktopShortcut {
     <#
-        首次运行时在桌面创建指向本脚本的快捷方式。可重复调用。
-        返回状态字符串，供调用方决定是否提示。
+        确保桌面上有一个指向本目录的快捷方式。每次启动都调用，可重复执行。
+
+        返回状态字符串，供调用方决定是否提示：
+          exists         已存在且指向正确，什么都没做
+          created        新建成功
+          fixed          存在但指向错了（目录被搬过），已修正
+          missing-entry  本目录没有 dsh-launcher.cmd，建了也用不了
+          no-desktop     取不到桌面路径
+          failed         创建/修正失败
+
+        和 v1.2.1 及以前的区别：以前用户删掉快捷方式后就再也不会补
+        （靠 state.json 里的 shortcutCreated 标记判断「用户主动删的」）。
+        现在每次启动都检测，删了就补回来——用户要的是「一直有」，
+        而不是「只建一次」。
     #>
     param([switch]$Quiet)
 
@@ -2345,11 +2382,8 @@ function Ensure-DesktopShortcut {
     try { $lnkPath = Get-DesktopShortcutPath } catch { return 'no-desktop' }
     if ([string]::IsNullOrWhiteSpace($lnkPath)) { return 'no-desktop' }
 
-    $state = Get-DshState
-    $alreadyMarked = [bool]($state -and $state.PSObject.Properties.Name -contains 'shortcutCreated' -and $state.shortcutCreated)
-
+    # 已存在：确认指向对不对。指错了（目录被整体搬走过）就修正。
     if (Test-Path $lnkPath) {
-        # 已存在：只要指错地方（例如整个目录被搬走）就修正。
         try {
             $shell = New-Object -ComObject WScript.Shell
             $existing = $shell.CreateShortcut($lnkPath)
@@ -2363,27 +2397,26 @@ function Ensure-DesktopShortcut {
             $lnk.TargetPath = $target
             $lnk.WorkingDirectory = $script:DshLauncher.Home
             $lnk.IconLocation = "$env:SystemRoot\System32\shell32.dll,13"
-            $lnk.Description = 'DSH 工具箱'
+            $lnk.Description = Get-DesktopShortcutName
             $lnk.Save()
+            if (-not $Quiet) { Write-Ok '桌面快捷方式指向已更新' }
             return 'fixed'
         }
         catch { return 'failed' }
     }
 
-    # 不存在且之前建过：说明是用户主动删的，不再强塞回去。
-    if ($alreadyMarked) { return 'removed-by-user' }
-
+    # 不存在：建一个。每次启动都会走到这里检查一次。
     try {
         $shell = New-Object -ComObject WScript.Shell
         $lnk = $shell.CreateShortcut($lnkPath)
         $lnk.TargetPath = $target
         $lnk.WorkingDirectory = $script:DshLauncher.Home
         $lnk.IconLocation = "$env:SystemRoot\System32\shell32.dll,13"
-        $lnk.Description = 'DSH 工具箱'
+        $lnk.Description = Get-DesktopShortcutName
         $lnk.Save()
 
         Save-DshStateExtra -Extra @{ shortcutCreated = $true }
-        if (-not $Quiet) { Write-Ok "已在桌面创建快捷方式：$($script:DshLauncher.ShortcutName)" }
+        if (-not $Quiet) { Write-Ok "已在桌面创建快捷方式：$(Get-DesktopShortcutName)" }
         return 'created'
     }
     catch {

@@ -122,6 +122,10 @@ if ($Action) {
         $null = Invoke-LauncherRelocate -Yes:(-not (Test-InteractiveConsole))
     }
 
+    # 快捷方式同样每次启动都检查。迁移之后 Home 已经指向新目录，
+    # 这里建出来的 .lnk 才会指向正确位置。
+    $null = Ensure-DesktopShortcut -Quiet
+
     # 除 stop / status 外，其余动作都要求已安装；缺了就现装。
     #
     # update 是例外：它自身的职责就是"没有就装、有就升级"，而且带 -Check
@@ -145,7 +149,15 @@ if (-not $NoRelocate) {
     $null = Invoke-LauncherRelocate
 }
 
-# 首次运行：没有 DSH 就先装好，再进菜单
+# 每次启动都检查桌面快捷方式：没有就补建，指错了就修正。
+# 放在安装之前——用户可能只是想看看菜单，快捷方式不该等安装完才出现。
+$null = Unblock-LauncherFiles
+$shortcutState = Ensure-DesktopShortcut
+if ($shortcutState -eq 'failed') {
+    Write-Note '（快捷方式没建成，不影响使用；下次启动会再试）'
+}
+
+# 没有 DSH 就先装好，再进菜单
 try {
     $null = Install-DshIfMissing -Quiet:$false
 }
@@ -160,14 +172,6 @@ catch {
     Write-Note '安装未完成。修复问题后重新双击运行即可。'
     if ($env:DSH_LAUNCHER_NO_PAUSE -ne '1') { Wait-AnyKey -Prompt '按任意键关闭…' }
     exit 1
-}
-
-# 首次运行的两件收尾工作：解除下载锁定、建桌面快捷方式。
-# 都放在安装成功之后，用户第一次双击就能拿到能用的东西。
-$null = Unblock-LauncherFiles
-$shortcutState = Ensure-DesktopShortcut
-if ($shortcutState -eq 'fixed') {
-    Write-Ok '桌面快捷方式指向已更新'
 }
 
 # 交互循环

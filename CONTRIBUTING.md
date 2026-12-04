@@ -245,6 +245,39 @@ $stillThere = @($map.Values | Where-Object { $_ -eq $ProcessId }).Count -gt 0
 
 登记表的清理要保守：只有「端口被别的 PID 占着」才能确定实例不在了，其余情况宁可多留一条。
 
+### 20. `[Parameter(Mandatory)]` 会拒绝空集合
+
+```powershell
+# XX 停掉最后一个实例时抛「无法将自变量绑定到参数 'Entries'，因为它是空集合」
+function Save-Registry {
+    param([Parameter(Mandatory)][array]$Entries)
+}
+```
+
+Mandatory 对集合类型要求**非空**。而「删掉最后一条」传进去的正好是空数组，属于合法输入。
+
+集合参数不要加 Mandatory，用默认值声明：
+
+```powershell
+param([array]$Entries = @())
+```
+
+同理，辅助性质的操作（写登记表、清缓存）要 `try { } catch { }` 包住，别让它们的失败盖掉已经成功的主操作。
+
+### 21. 快捷方式不能只在首次运行时建
+
+早期版本用 `state.json` 里的 `shortcutCreated` 标记判断「用户是不是主动删的」，删过一次就再也不补。用户的实际期望是「桌面上一直有」。
+
+现在 `Ensure-DesktopShortcut` 每次启动都调用，三个分支：
+
+- 不存在 → 创建
+- 存在但指向不对（目录被搬过）→ 修正
+- 存在且正确 → 什么都不做
+
+**多开要注意命名冲突**：`dsh-launcher-a` 和 `dsh-launcher` 如果都用「DSH 工具箱.lnk」，后启动的会覆盖前一个。所以实例目录的快捷方式名带后缀，见 `Get-DesktopShortcutName`。
+
+调用点有两处：菜单路径（安装之前就建，不该等 600 MB 下完）和 `-Action` 路径（迁移之后建，这样指向的是新位置）。
+
 ## 自更新是怎么工作的
 
 拆成两段：
