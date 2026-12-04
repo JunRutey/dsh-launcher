@@ -79,16 +79,20 @@ jobs:
             $notes = "首次使用请下载 dsh-launcher-$ver-src.zip，解压到 文档\dsh-launcher 后双击 dsh-launcher.cmd。"
           }
 
-          $footer = @"
-
----
-
-**首次使用**：下载 `dsh-launcher-$ver-src.zip`，解压到 ``文档\dsh-launcher``，双击 `dsh-launcher.cmd`。
-第一次运行会自动安装 Node.js（如需要）和 DSH 本体，约 600 MB，需要 5～15 分钟。
-
-**已经装过**：菜单里按 ``C`` 即可更新到本版本。
-"@
-          $notes = $notes + $footer
+          # 发布说明末尾的固定说明。
+          # 这里刻意不用 here-string：PowerShell 要求 @" 与 "@ 必须顶格，
+          # 而顶格会把内容踢出 YAML 的 run: | 缩进块，整个 workflow 解析失败。
+          # 用数组 join 拼多行，内容就不会碰到行首。
+          $footerLines = @(
+            ''
+            '---'
+            ''
+            ('**首次使用**：下载 `dsh-launcher-{0}-src.zip`，解压到 ``文档\dsh-launcher``，双击 `dsh-launcher.cmd`。' -f $ver)
+            '第一次运行会自动安装 Node.js（如需要）和 DSH 本体，约 600 MB，需要 5～15 分钟。'
+            ''
+            '**已经装过**：菜单里按 ``C`` 即可更新到本版本。'
+          )
+          $notes = $notes + "`n" + ($footerLines -join "`n")
           Set-Content -Path $notesFile -Value $notes -Encoding UTF8
 
           # 用 gh 创建 release 并上传资产
