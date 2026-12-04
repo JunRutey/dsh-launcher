@@ -12,6 +12,12 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# 进度条与缓存探测的内部状态。StrictMode 下必须先声明再读，
+# 统一在这里初始化，函数里只管赋值。
+$script:__npmCachePath = ''
+$script:__lastBytes = $null
+$script:__lastSampleSec = -1
+
 # ---------------------------------------------------------------------------
 # 路径与默认值
 # ---------------------------------------------------------------------------
@@ -43,13 +49,16 @@ $script:DshLauncher = [pscustomobject]@{
     DefaultPort = 3080
     # 单次 npm 调用的上限。npm install 在冷缓存下实测可达 9 分钟以上。
     NpmTimeoutSeconds = 1800
+    # 进度条分母。npm 不提供下载体积，实测装完 runtime 约 620 MB，
+    # 这里固定按 700 MB 折算百分比，装完自然停在 85~90%。
+    InstallBudgetMB = 700
     # dsh web 的启动目录，决定新会话默认落在哪个工作区。
     DefaultWorkspace = $script:ResolvedWorkspace
     # 推荐安装位置（仅用于提示与文档，不参与实际路径计算）。
     RecommendedHome = $script:RecommendedHome
 
     # 启动器自身的信息（与 DSH 版本无关）。
-    Version = '1.0.0'
+    Version = '1.2.0'
     # 发布仓库。自更新按这里拼 GitHub API 地址。
     RepoOwner = 'JunRutey'
     RepoName = 'dsh-launcher'
@@ -207,6 +216,245 @@ function Wait-AnyKey {
         Write-Host ''
     }
     catch { Write-Host '' }
+}
+
+function Read-ConfirmKey {
+    <#
+        单键确认，沿用菜单那套“不用回车”的手感。
+        返回 'Y' 或 'N'；无法交互时返回 Default，让调用方决定怎么继续。
+    #>
+    param(
+        [string]$Prompt = '确认吗？',
+        [ValidateSet('Y', 'N')][string]$Default = 'N'
+    )
+
+    if (-not (Test-InteractiveConsole)) { return $Default }
+
+    $hint = if ($Default -eq 'Y') { '[Y/n]' } else { '[y/N]' }
+    Write-Host "$Prompt $hint " -NoNewline -ForegroundColor Yellow
+
+    try {
+        $key = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
+        if ($null -eq $key) { Write-Host ''; return $Default }
+
+        $ch = $key.Character
+        Write-Host ''
+
+        if (-not $ch -or [char]::IsControl($ch)) { return $Default }
+
+        switch -Regex ([string]$ch) {
+            '^[Yy]$' { return 'Y' }
+            '^[Nn]$' { return 'N' }
+            default  { return $Default }
+        }
+    }
+    catch {
+        Write-Host ''
+        return $Default
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 目录体积：进度条每秒采样一次，必须是毫秒级
+# ---------------------------------------------------------------------------
+
+function Initialize-DirectorySizeProbe {
+    <#
+        用 FindFirstFileEx 原生遍历统计目录体积。
+
+        为什么不用 Get-ChildItem -Recurse：实测 4.2 万文件的 runtime 目录
+        需要 6.6 秒，EnumerateFiles 要 15 秒。进度条每秒采样一次，用它们
+        会自己把自己卡住，还和 npm 抢磁盘 IO——实测会明显拖慢安装。
+        FindFirstFileEx 走同一份目录元数据，实测 0.7 秒，可以放进 1 秒节拍。
+
+        类型只注册一次；重复 Add-Type 会因类型已存在而报错。
+    #>
+    if ('DshDirSize.Probe' -as [type]) { return }
+
+    $cs = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+namespace DshDirSize
+{
+    public static class Probe
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WIN32_FIND_DATA
+        {
+            public uint dwFileAttributes;
+            public uint ftCreationTimeLow, ftCreationTimeHigh;
+            public uint ftLastAccessTimeLow, ftLastAccessTimeHigh;
+            public uint ftLastWriteTimeLow, ftLastWriteTimeHigh;
+            public uint nFileSizeHigh;
+            public uint nFileSizeLow;
+            public uint dwReserved0;
+            public uint dwReserved1;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string cFileName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+            public string cAlternateFileName;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr FindFirstFileEx(string lpFileName, int fInfoLevelId,
+            out WIN32_FIND_DATA lpFindFileData, int fSearchOp, IntPtr lpSearchFilter, int dwAdditionalFlags);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool FindNextFile(IntPtr hFindFile, out WIN32_FIND_DATA lpFindFileData);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool FindClose(IntPtr hFindFile);
+
+        private const int FindExInfoBasic = 1;
+        private const int FindExSearchNameMatch = 0;
+        private const int FIND_FIRST_EX_LARGE_FETCH = 2;
+        private const uint FILE_ATTRIBUTE_DIRECTORY = 0x10;
+        private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+
+        public static long DirectoryBytes(string root)
+        {
+            if (string.IsNullOrEmpty(root) || !System.IO.Directory.Exists(root)) return 0;
+            long total = 0;
+            var stack = new Stack<string>();
+            stack.Push(root);
+            while (stack.Count > 0)
+            {
+                string dir = stack.Pop();
+                WIN32_FIND_DATA fd;
+                IntPtr h = FindFirstFileEx(dir + "\\*", FindExInfoBasic, out fd,
+                    FindExSearchNameMatch, IntPtr.Zero, FIND_FIRST_EX_LARGE_FETCH);
+                if (h == IntPtr.Zero || h.ToInt64() == -1) continue;
+                try
+                {
+                    do
+                    {
+                        if (fd.cFileName == "." || fd.cFileName == "..") continue;
+                        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+                        {
+                            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
+                            stack.Push(System.IO.Path.Combine(dir, fd.cFileName));
+                        }
+                        else
+                        {
+                            total += ((long)fd.nFileSizeHigh << 32) + (long)fd.nFileSizeLow;
+                        }
+                    }
+                    while (FindNextFile(h, out fd));
+                }
+                finally { FindClose(h); }
+            }
+            return total;
+        }
+    }
+}
+'@
+
+    Add-Type -TypeDefinition $cs -Language CSharp
+}
+
+function Get-DirectorySizeBytes {
+    <#
+        目录总字节数。目录不存在返回 0；原生探测不可用时退回 Get-ChildItem。
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path)) { return 0L }
+
+    try {
+        Initialize-DirectorySizeProbe
+        return [long][DshDirSize.Probe]::DirectoryBytes($Path)
+    }
+    catch {
+        # 受限环境（如禁用 Add-Type）下退回托管实现，慢但正确。
+        $sum = 0L
+        try {
+            foreach ($f in [System.IO.Directory]::EnumerateFiles($Path, '*', [System.IO.SearchOption]::AllDirectories)) {
+                try { $sum += (New-Object System.IO.FileInfo $f).Length } catch { }
+            }
+        }
+        catch { }
+        return $sum
+    }
+}
+
+function Get-NpmCachePath {
+    <#
+        npm 的缓存目录。npm 先把 tarball 下到 _cacache，再解压到 prefix，
+        所以下载阶段几乎只有 cache 在长，只看 runtime 会一直是 0%。
+
+        优先问 npm 自己要（用户可能改过 .npmrc），失败则用默认位置。
+    #>
+    if ($script:__npmCachePath) { return $script:__npmCachePath }
+
+    $fallback = Join-Path $env:LOCALAPPDATA 'npm-cache'
+    $resolved = $fallback
+
+    try {
+        $stamp = [guid]::NewGuid().ToString('N')
+        $out = Join-Path $script:DshLauncher.LogDir "npmcache-$stamp.txt"
+        New-Item -ItemType Directory -Path $script:DshLauncher.LogDir -Force | Out-Null
+
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = 'cmd.exe'
+        $psi.Arguments = '/c npm config get cache > "' + $out + '" 2>nul'
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.WorkingDirectory = (Get-Location).Path
+
+        $p = New-Object System.Diagnostics.Process
+        $p.StartInfo = $psi
+        if ($p.Start()) {
+            if ($p.WaitForExit(15000)) {
+                $text = (Read-TextShared -Path $out).Trim()
+                if ($text -and (Test-Path $text)) { $resolved = $text }
+            }
+            else {
+                try { $p.Kill() } catch { }
+            }
+        }
+        $p.Dispose()
+        Remove-Item $out -Force -ErrorAction SilentlyContinue
+    }
+    catch { }
+
+    if (-not (Test-Path $resolved)) { $resolved = $fallback }
+    $script:__npmCachePath = $resolved
+    return $resolved
+}
+
+function Write-ProgressBar {
+    <#
+        单行原地刷新的进度条。
+
+        不用 Write-Progress：它在 5.1 下会占掉额外屏幕行，与 Write-Host
+        输出交错时闪烁严重，而且关窗口时可能留下残影。这里用 \r 回到行首
+        重写同一行，配合 Write-Host -NoNewline。
+
+        -Percent 传 -1 表示进度未知，只显示已下载量。
+    #>
+    param(
+        [Parameter(Mandatory)][int]$Percent,
+        [string]$Detail = '',
+        [int]$Width = 30
+    )
+
+    $p = [Math]::Max(0, [Math]::Min(100, $Percent))
+    $filled = [int][Math]::Round($Width * $p / 100.0)
+    $empty = $Width - $filled
+
+    $bar = ('=' * $filled) + (' ' * $empty)
+    if ($filled -gt 0 -and $filled -lt $Width) {
+        # 进度头部用一个箭头，视觉上更像在前进。
+        $bar = ('=' * ($filled - 1)) + '>' + (' ' * $empty)
+    }
+
+    $line = if ($Percent -lt 0) { "  [ $bar ]  $Detail" } else { "  [ $bar ]  {0,3}%  $Detail" -f $p }
+
+    # 补空格清掉上一行的尾巴，否则缩短时会有残留字符。
+    $pad = [Math]::Max(0, 78 - $line.Length)
+    Write-Host ("`r" + $line + (' ' * $pad)) -NoNewline -ForegroundColor DarkGray
 }
 
 function ConvertTo-SplatArguments {
@@ -414,12 +662,169 @@ function Test-SemverSatisfies {
 # npm 调用
 # ---------------------------------------------------------------------------
 
+# --- 进程树管理 -------------------------------------------------------------
+#
+# 为什么需要 Job 对象：npm 是 cmd.exe 派生的 node，node 再派生安装脚本。
+# 只 Kill cmd.exe 不会带走 node——实测关掉窗口后 node 仍在后台把 600 MB
+# 下完。把进程挂到带 KILL_ON_JOB_CLOSE 的 Job 上，PowerShell 进程一结束
+# （关窗、崩溃、被杀），句柄关闭，整个进程树一起结束。
+
+function Initialize-ProcessJobHelpers {
+    if ('DshProcessJob.Job' -as [type]) { return }
+
+    $cs = @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace DshProcessJob
+{
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IO_COUNTERS
+    {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
+    public static class Job
+    {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetInformationJobObject(IntPtr hJob, int JobObjectInfoClass,
+            IntPtr lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+        private const int JobObjectExtendedLimitInformation = 9;
+        private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
+        private const uint PROCESS_SET_QUOTA = 0x0100;
+        private const uint PROCESS_TERMINATE = 0x0001;
+
+        public static IntPtr Create()
+        {
+            IntPtr h = CreateJobObject(IntPtr.Zero, null);
+            if (h == IntPtr.Zero) return IntPtr.Zero;
+
+            var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+            int len = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+            IntPtr buf = Marshal.AllocHGlobal(len);
+            try
+            {
+                Marshal.StructureToPtr(info, buf, false);
+                if (!SetInformationJobObject(h, JobObjectExtendedLimitInformation, buf, (uint)len))
+                {
+                    CloseHandle(h);
+                    return IntPtr.Zero;
+                }
+            }
+            finally { Marshal.FreeHGlobal(buf); }
+            return h;
+        }
+
+        public static bool Assign(IntPtr job, int pid)
+        {
+            if (job == IntPtr.Zero) return false;
+            IntPtr hp = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid);
+            if (hp == IntPtr.Zero) return false;
+            try { return AssignProcessToJobObject(job, hp); }
+            finally { CloseHandle(hp); }
+        }
+
+        public static void Terminate(IntPtr job)
+        {
+            if (job == IntPtr.Zero) return;
+            TerminateJobObject(job, 1);
+        }
+
+        public static void Close(IntPtr job)
+        {
+            if (job == IntPtr.Zero) return;
+            CloseHandle(job);
+        }
+    }
+}
+'@
+
+    Add-Type -TypeDefinition $cs -Language CSharp
+}
+
+function Test-CancelKeyPressed {
+    <#
+        非阻塞地看一眼有没有按下取消键。
+
+        必须先用 Test-InteractiveConsole 判断：stdin 被重定向时
+        [Console]::KeyAvailable 会抛 InvalidOperationException，
+        而且按键永远不会到来。
+    #>
+    param([char]$Key = 'C')
+
+    if (-not (Test-InteractiveConsole)) { return $false }
+
+    try {
+        while ([Console]::KeyAvailable) {
+            $k = [Console]::ReadKey($true)
+            if ($k.Key -eq [ConsoleKey]$Key) { return $true }
+        }
+    }
+    catch { return $false }
+
+    return $false
+}
+
 function Invoke-NpmText {
     param(
         [Parameter(Mandatory)][string[]]$NpmArguments,
         [switch]$AllowFailure,
-        # 只有长任务（npm install）才逐行回显，避免把 npm view 的 JSON 刷屏。
-        [switch]$Stream
+        # 只有长任务（npm install）才显示进度条，避免把 npm view 的 JSON 刷屏。
+        [switch]$Stream,
+        # 进度条要采样的目录。为空则不显示进度。
+        [string]$WatchPath = '',
+        # 额外要计入的目录（npm cache 等）。
+        [string[]]$WatchExtra = @(),
+        # 允许按 C 取消。
+        [switch]$AllowCancel
     )
 
     <#
@@ -429,6 +834,10 @@ function Invoke-NpmText {
         管道读取要等所有写端关闭，脚本就会永久卡在安装之后。
         为什么不用 Start-Process：Windows PowerShell 5.1 在带重定向时，
         -PassThru 返回对象的 ExitCode 可能为 $null，无法判定成败。
+
+        取消：进程挂进带 KILL_ON_JOB_CLOSE 的 Job 对象。按 C 时 Terminate
+        整个 Job；窗口被关掉时 PowerShell 进程消失、Job 句柄关闭，npm 与它
+        派生的 node 一起结束——不会留在后台把 600 MB 下完。
     #>
     $stamp = [guid]::NewGuid().ToString('N')
     New-Item -ItemType Directory -Path $script:DshLauncher.LogDir -Force | Out-Null
@@ -452,43 +861,105 @@ function Invoke-NpmText {
 
     $process = $null
     $exitCode = $null
+    $jobHandle = [IntPtr]::Zero
+    $cancelled = $false
     try {
         $process = New-Object System.Diagnostics.Process
         $process.StartInfo = $psi
         if (-not $process.Start()) { throw '无法启动 npm。' }
 
+        # 挂 Job 要在进程刚起来时做，晚了孙进程可能已经脱离。
+        try {
+            Initialize-ProcessJobHelpers
+            $jobHandle = [DshProcessJob.Job]::Create()
+            if ($jobHandle -ne [IntPtr]::Zero) {
+                $null = [DshProcessJob.Job]::Assign($jobHandle, $process.Id)
+            }
+        }
+        catch { $jobHandle = [IntPtr]::Zero }
+
         $deadline = (Get-Date).AddSeconds($script:DshLauncher.NpmTimeoutSeconds)
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $lastBeat = -1
         $outPos = 0L
         $errPos = 0L
+        $budgetBytes = [long]$script:DshLauncher.InstallBudgetMB * 1MB
+        $script:__lastBytes = $null
+        $script:__lastSampleSec = -1
+
+        $showProgress = $Stream -and $WatchPath
+
+        # 基线：目录里原本就有的东西（旧 runtime 残留、cache 里的旧包）
+        # 不能算进本次下载进度，否则一开局就显示几十个百分点。
+        $baselineBytes = 0L
+        if ($showProgress) {
+            $baselineBytes = Get-DirectorySizeBytes -Path $WatchPath
+            foreach ($extra in $WatchExtra) {
+                if ($extra) { $baselineBytes += Get-DirectorySizeBytes -Path $extra }
+            }
+        }
 
         while (-not $process.HasExited) {
             if ((Get-Date) -gt $deadline) {
+                if ($jobHandle -ne [IntPtr]::Zero) { try { [DshProcessJob.Job]::Terminate($jobHandle) } catch { } }
                 try { $process.Kill() } catch { }
                 throw "npm $($NpmArguments -join ' ') 超时（$($script:DshLauncher.NpmTimeoutSeconds) 秒）。"
             }
 
-            if ($Stream) {
-                # 增量回显 npm 的输出，并每 60 秒报一次已用时。
-                $outPos = Write-NewText -Path $outFile -Position $outPos
-                $errPos = Write-NewText -Path $errFile -Position $errPos
-
-                $elapsed = [int][math]::Floor($sw.Elapsed.TotalSeconds)
-                if (($elapsed - $lastBeat) -ge 60) {
-                    $lastBeat = $elapsed
-                    $ts = [timespan]::FromSeconds($elapsed).ToString('mm\:ss')
-                    Write-Host "      安装中… 已用时 $ts" -ForegroundColor DarkGray
-                }
+            if ($AllowCancel -and (Test-CancelKeyPressed -Key 'C')) {
+                $cancelled = $true
+                if ($jobHandle -ne [IntPtr]::Zero) { try { [DshProcessJob.Job]::Terminate($jobHandle) } catch { } }
+                try { $process.Kill() } catch { }
+                break
             }
 
-            Start-Sleep -Milliseconds 700
+            if ($showProgress) {
+                # 采样本地已落盘体积，按 700 MB 折算。
+                # 每 2 秒采一次：原生遍历实测约 0.75 秒，1 秒一次会有一半时间
+                # 在扫盘，和 npm 抢 IO 反而拖慢安装。
+                $tickSec = [int][math]::Floor($sw.Elapsed.TotalSeconds)
+                if (($tickSec % 2) -eq 0 -and $tickSec -ne $script:__lastSampleSec) {
+                    $script:__lastSampleSec = $tickSec
+
+                    # npm 分两段写盘：先下到 cache，再解压到 prefix。
+                    # 只量 prefix 会在整个下载阶段一直是 0%，所以两处都要算。
+                    $bytes = Get-DirectorySizeBytes -Path $WatchPath
+                    foreach ($extra in $WatchExtra) {
+                        if ($extra) { $bytes += Get-DirectorySizeBytes -Path $extra }
+                    }
+
+                    # 只算本次新增的部分。
+                    $delta = $bytes - $baselineBytes
+                    if ($delta -lt 0) { $delta = 0 }
+                    $script:__lastBytes = $delta
+                }
+
+                $bytes = if ($null -ne $script:__lastBytes) { $script:__lastBytes } else { 0 }
+                $percent = if ($budgetBytes -gt 0) { [int][Math]::Floor($bytes * 100 / $budgetBytes) } else { -1 }
+                if ($percent -gt 92) { $percent = 92 }   # 剩下的留给校验
+                if ($percent -lt 0) { $percent = 0 }
+
+                $mb = [math]::Round($bytes / 1MB)
+                $ts = [timespan]::FromSeconds($tickSec).ToString('mm\:ss')
+                Write-ProgressBar -Percent $percent -Detail ("{0} MB / {1} MB   已用时 {2}   按 C 取消" -f $mb, $script:DshLauncher.InstallBudgetMB, $ts)
+            }
+            elseif ($Stream) {
+                # 没有可采样的目录时，退回增量回显 npm 输出。
+                $outPos = Write-NewText -Path $outFile -Position $outPos
+                $errPos = Write-NewText -Path $errFile -Position $errPos
+            }
+
+            Start-Sleep -Milliseconds 1000
         }
 
-        $process.WaitForExit()
-        $exitCode = $process.ExitCode
+        if (-not $cancelled) {
+            $process.WaitForExit()
+            $exitCode = $process.ExitCode
+        }
 
-        if ($Stream) {
+        if ($showProgress) {
+            Write-Host ''
+        }
+        elseif ($Stream) {
             $null = Write-NewText -Path $outFile -Position $outPos
             $null = Write-NewText -Path $errFile -Position $errPos
             $total = [timespan]::FromSeconds([int][math]::Floor($sw.Elapsed.TotalSeconds)).ToString('mm\:ss')
@@ -497,6 +968,12 @@ function Invoke-NpmText {
     }
     finally {
         if ($process) { $process.Dispose() }
+        if ($jobHandle -ne [IntPtr]::Zero) { try { [DshProcessJob.Job]::Close($jobHandle) } catch { } }
+    }
+
+    if ($cancelled) {
+        Remove-Item $outFile, $errFile -Force -ErrorAction SilentlyContinue
+        throw '已取消安装。'
     }
 
     $outText = if (Test-Path $outFile) { Read-TextShared -Path $outFile } else { '' }
@@ -617,7 +1094,6 @@ function Install-NodeViaWinget {
 
     # winget 是控制台程序，直接用 & 调用并实时继承输出即可；
     # 它不会像 npm 那样派生孙进程持有管道，因此不存在句柄挂起问题。
-    $before = $null
     & winget install --id OpenJS.NodeJS.LTS --accept-source-agreements --accept-package-agreements --silent --disable-interactivity 2>&1 |
         ForEach-Object { Write-Note ("$_".Trim()) }
     $code = $LASTEXITCODE
@@ -736,7 +1212,9 @@ function Get-DshRunVersion {
 function Install-DshVersion {
     param(
         [Parameter(Mandatory)][string]$Version,
-        [switch]$Quiet
+        [switch]$Quiet,
+        # 允许按 C 取消安装。
+        [switch]$AllowCancel
     )
 
     $runtime = $script:DshLauncher.Runtime
@@ -755,11 +1233,26 @@ function Install-DshVersion {
     $spec = "$($script:DshLauncher.Package)@$Version"
     if (-not $Quiet) { Write-Note "npm install --prefix runtime $spec" }
 
-    # 输出已由 -Stream 实时回显，此处不再重复打印。
+    # 提前把原生测速类型编译好。Add-Type 冷启动在 5.1 下要 3 秒多，
+    # 放在进度条循环里会让第一秒卡住不动。先热身，循环里就只剩 0.7 秒的遍历。
+    if (-not $Quiet) {
+        try { Initialize-DirectorySizeProbe } catch { }
+    }
+
+    # npm 不提供下载体积，进度条按 InstallBudgetMB（700 MB）折算实际落盘大小。
+    # 实测装完 runtime 约 620 MB，所以进度会自然停在 85~90%，剩下的留给校验。
+    # 进度条同时看 runtime（解压落点）和 npm cache（下载落点），
+    # 两者都算才覆盖“先下载、后解压”两个阶段。
+    $watchArgs = @{}
+    if (-not $Quiet) {
+        $watchArgs['WatchPath'] = $runtime
+        try { $watchArgs['WatchExtra'] = @(Get-NpmCachePath) } catch { }
+    }
+
     $result = Invoke-NpmText -NpmArguments @(
         'install', '--prefix', $runtime, $spec,
         '--no-save', '--no-audit', '--no-fund', '--loglevel=error'
-    ) -Stream:(!$Quiet)
+    ) -Stream:(!$Quiet) -AllowCancel:$AllowCancel @watchArgs
 
     $installed = Get-InstalledDshVersion
     if (-not $installed) { throw "安装后仍读不到 DSH 版本，安装可能已失败。" }
@@ -768,6 +1261,129 @@ function Install-DshVersion {
     }
 
     return $installed
+}
+
+function Get-VersionsNewestFirst {
+    <#
+        取全部已发布版本，按 semver 从新到旧排好。
+        原来这段排序内联在 Get-LatestPublishedVersion 里，更新时要列全部
+        新版本供用户挑，抽出来复用。
+    #>
+    $candidates = @(Get-PublishedVersions)
+    if ($candidates.Count -eq 0) { return @() }
+
+    # 去重后再排：npm 的 versions 偶尔会带重复项。
+    $seen = @{}
+    $unique = @()
+    foreach ($v in $candidates) {
+        if (-not $seen.ContainsKey($v)) { $seen[$v] = $true; $unique += $v }
+    }
+
+    # Sort-Object 是字符串排序（0.2.10 会排在 0.2.9 前面），
+    # 这里用 Compare-Semver 做插入排序，n 只有几十，代价可忽略。
+    $ordered = New-Object System.Collections.ArrayList
+    foreach ($candidate in $unique) {
+        $inserted = $false
+        for ($i = 0; $i -lt $ordered.Count; $i++) {
+            if ((Compare-Semver $candidate $ordered[$i]) -gt 0) {
+                $ordered.Insert($i, $candidate) | Out-Null
+                $inserted = $true
+                break
+            }
+        }
+        if (-not $inserted) { $ordered.Add($candidate) | Out-Null }
+    }
+
+    return @($ordered)
+}
+
+function Select-DshVersion {
+    <#
+        列出所有比当前版本新的已发布版本，让用户用单键选。
+
+        标号规则沿用菜单手感：前 9 个用 1-9，之后用 A-Z（最多 35 个）。
+        第一个选项就是最新版，直接按 1 即可；Q 取消。
+        返回选中的版本号；取消或无新版本返回 $null。
+    #>
+    param(
+        [Parameter(Mandatory)][string]$CurrentVersion,
+        [string]$NodeVersion = ''
+    )
+
+    $all = Get-VersionsNewestFirst
+    if ($all.Count -eq 0) { throw 'npm 上没有取到任何已发布版本。' }
+
+    # 只留比当前新的。
+    $newer = @($all | Where-Object { (Compare-Semver $_ $CurrentVersion) -gt 0 })
+    if ($newer.Count -eq 0) { return $null }
+
+    if (-not $NodeVersion) {
+        try { $NodeVersion = Get-LocalNodeVersion } catch { $NodeVersion = '' }
+    }
+
+    # 超过 35 个（9 数字 + 26 字母）截断，再多列表也看不完。
+    $maxPick = 35
+    $shown = @($newer | Select-Object -First $maxPick)
+
+    $labels = @('1','2','3','4','5','6','7','8','9')
+    # 注意不能写 ([char]'A'..[char]'Z')：PowerShell 会把 char 区间当成
+    # ASCII 码数值区间，得到 "65666...90" 这样的数字串。
+    # 必须显式按码点生成。
+    for ($code = 65; $code -le 90; $code++) { $labels += [string][char]$code }
+
+    Write-Host ''
+    Write-Host '  可更新的版本（新的在前）' -ForegroundColor Cyan
+    Write-Host ''
+
+    # 这里刻意不逐个查 engines：每查一个版本就是一次 npm 往返，
+    # 35 个版本要几十秒。改成选中之后再校验一次，只有不兼容时才会多花时间。
+    for ($i = 0; $i -lt $shown.Count; $i++) {
+        $v = $shown[$i]
+        $label = $labels[$i]
+        if ($i -eq 0) {
+            Write-Host ("    [{0}]  ★ {1}  （最新）" -f $label, $v) -ForegroundColor Green
+        }
+        else {
+            Write-Host ("    [{0}]    {1}" -f $label, $v) -ForegroundColor White
+        }
+    }
+
+    if ($newer.Count -gt $shown.Count) {
+        Write-Host "    …… 另有 $($newer.Count - $shown.Count) 个更旧的版本未列出" -ForegroundColor DarkGray
+    }
+
+    Write-Host ''
+    Write-Host '    按对应字母/数字键选择，[Q] 取消' -ForegroundColor DarkGray
+    Write-Host ''
+
+    while ($true) {
+        $choice = Read-MenuKey -Prompt '  请按键：'
+        Write-Host ''
+
+        if ([string]::IsNullOrEmpty($choice)) { return $null }   # 非交互环境，交给调用方
+        if ($choice -eq 'Q') { return $null }
+
+        $idx = [array]::IndexOf($labels, $choice)
+        if ($idx -lt 0 -or $idx -ge $shown.Count) {
+            Write-Warn2 "无效选项：$choice"
+            continue
+        }
+
+        # 选中后才查一次 engines，避免为整张列表付几十次网络往返。
+        $candidate = $shown[$idx]
+        $engines = $null
+        try { $engines = Get-VersionEngines -Version $candidate } catch { $engines = $null }
+
+        if (-not [string]::IsNullOrWhiteSpace($engines) -and $NodeVersion) {
+            if (-not (Test-SemverSatisfies -Version $NodeVersion -Range $engines)) {
+                Write-Warn2 "$candidate 要求 node $engines，本机 Node $NodeVersion 不满足"
+                Write-Note '换一个版本，或先升级 Node.js'
+                continue
+            }
+        }
+
+        return $candidate
+    }
 }
 
 function Get-LatestPublishedVersion {
@@ -792,23 +1408,8 @@ function Get-LatestPublishedVersion {
         return [pscustomobject]@{ Version = $value.Value; Channel = $Channel }
     }
 
-    $candidates = @(Get-PublishedVersions | Sort-Object -Property @{ Expression = { $_ } } -Unique)
-    if ($candidates.Count -eq 0) { throw "npm 上没有取到任何已发布版本。" }
-
-    $sorted = @($candidates | Sort-Object @{ Expression = { $_ } })
-    # Sort-Object 是字符串排序，这里用 semver 比较重新排一次。
-    $ordered = New-Object System.Collections.ArrayList
-    foreach ($candidate in $candidates) {
-        $inserted = $false
-        for ($i = 0; $i -lt $ordered.Count; $i++) {
-            if ((Compare-Semver $candidate $ordered[$i]) -gt 0) {
-                $ordered.Insert($i, $candidate) | Out-Null
-                $inserted = $true
-                break
-            }
-        }
-        if (-not $inserted) { $ordered.Add($candidate) | Out-Null }
-    }
+    $ordered = Get-VersionsNewestFirst
+    if ($ordered.Count -eq 0) { throw "npm 上没有取到任何已发布版本。" }
 
     $skipped = @()
     foreach ($candidate in $ordered) {
@@ -835,8 +1436,12 @@ function Install-DshIfMissing {
         返回装好的版本；已存在则直接返回现有版本。
 
         -Quiet 用于菜单启动时静默检查，避免已安装时还刷一堆输出。
+        -Yes 跳过“是否安装”的确认（用于已确认过的命令行场景）。
     #>
-    param([switch]$Quiet)
+    param(
+        [switch]$Quiet,
+        [switch]$Yes
+    )
 
     $existing = Get-DshRunVersion
     if ($existing) {
@@ -845,7 +1450,16 @@ function Install-DshIfMissing {
     }
 
     if (-not $Quiet) {
-        Write-Warn2 '未检测到已安装的 DSH，开始安装'
+        Write-Warn2 '未检测到已安装的 DSH'
+    }
+
+    # 首次安装要下载约 600 MB，必须先问一句再动手。
+    if (-not $Yes) {
+        $answer = Read-ConfirmKey -Prompt "  是否现在下载并安装 DSH？" -Default 'Y'
+        if ($answer -ne 'Y') {
+            Write-Note '已取消安装。'
+            throw '用户取消了首次安装。'
+        }
     }
 
     # 先确保 Node 可用
@@ -881,59 +1495,384 @@ function Install-DshIfMissing {
 # 端口与进程
 # ---------------------------------------------------------------------------
 
+function Get-ListeningMap {
+    <#
+        返回「监听端口 -> PID」的映射表。
+
+        为什么用 netstat 而不是 Get-NetTCPConnection：后者走 CIM/WMI，
+        在某些环境（受限会话、CIM 服务异常）下会直接抛「无法从客户端中访问
+        CIM 资源」，整个状态查询就废了。netstat 是纯控制台命令，只要系统
+        能联网就一定能跑。
+
+        也不用管道读它：沙箱/受限环境里子进程管道会被拦，改为 cmd 重定向到
+        临时文件再读，和 npm 调用是同一套思路。
+    #>
+    $map = @{}
+    $tmp = Join-Path $script:DshLauncher.LogDir ("netstat-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + ".txt")
+
+    try {
+        New-Item -ItemType Directory -Path $script:DshLauncher.LogDir -Force | Out-Null
+
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = 'cmd.exe'
+        $psi.Arguments = '/c netstat -ano -p TCP > "' + $tmp + '" 2>nul'
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.WorkingDirectory = (Get-Location).Path
+
+        $p = New-Object System.Diagnostics.Process
+        $p.StartInfo = $psi
+        if ($p.Start()) {
+            if (-not $p.WaitForExit(20000)) { try { $p.Kill() } catch { } }
+        }
+        $p.Dispose()
+
+        foreach ($line in (Read-TextShared -Path $tmp) -split "`r?`n") {
+            # 形如：  TCP    127.0.0.1:3080    0.0.0.0:0    LISTENING    6724
+            if ($line -notmatch 'LISTENING\s+(\d+)\s*$') { continue }
+            $procId = [int]$Matches[1]
+            if ($line -match '(\d+\.\d+\.\d+\.\d+|\*|\[::\]):(\d+)\s') {
+                $port = [int]$Matches[2]
+                if (-not $map.ContainsKey($port)) { $map[$port] = $procId }
+            }
+        }
+    }
+    catch { }
+    finally {
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    }
+
+    return $map
+}
+
+function Get-DshInstanceRegistryPath {
+    <#
+        实例登记文件放在用户数据目录下（不是启动器目录），
+        这样多个实例目录共用同一份登记，互相看得见。
+    #>
+    $base = $env:DSH_HOME
+    if ([string]::IsNullOrWhiteSpace($base)) { $base = Join-Path $env:USERPROFILE '.dsh' }
+    return (Join-Path $base 'launcher-instances.json')
+}
+
+function Get-DshInstanceRegistry {
+    <#
+        读实例登记表：我们启动过的 dsh web 的 PID、端口、目录。
+
+        为什么需要它：判断「这个 PID 是不是 DSH」最准的是命令行，但命令行
+        依赖 CIM，某些环境下拿不到。自己启动的实例有记录，查表即可，
+        不需要任何系统接口。
+
+        读失败一律返回空数组，不影响主流程。
+    #>
+    $path = Get-DshInstanceRegistryPath
+    if (-not (Test-Path $path)) { return @() }
+
+    try {
+        $raw = Read-TextShared -Path $path
+        if ([string]::IsNullOrWhiteSpace($raw)) { return @() }
+        $data = $raw | ConvertFrom-Json
+        return @($data)
+    }
+    catch { return @() }
+}
+
+function Save-DshInstanceRegistry {
+    <#
+        写实例登记表，顺便清掉已经不存在的 PID。
+        进程被杀后残留的记录会让下次判断出错，所以每次写入都做一次清理。
+    #>
+    param([Parameter(Mandatory)][array]$Entries)
+
+    $path = Get-DshInstanceRegistryPath
+    $listening = Get-ListeningMap
+
+    $alive = @()
+    foreach ($e in $Entries) {
+        if (-not $e) { continue }
+        $pid_ = 0
+        if ($e.PSObject.Properties.Name -contains 'ProcessId') { $pid_ = [int]$e.ProcessId }
+        if ($pid_ -le 0) { continue }
+
+        # 存活判定用「是否还在监听端口」，不用 Get-Process。
+        #
+        # 原因：实测在受限环境里 Get-Process -Id 对明明活着的进程会返回
+        # 空（进程还在监听端口，Get-Process 却查不到），拿它判生死会把
+        # 正在跑的实例误删。端口监听表来自 netstat，与进程 API 无关，可靠。
+        #
+        # 刚登记的条目给一个宽限期：进程刚起来可能还没开始监听，
+        # 这时不能判死。
+        $startedAt = $null
+        if ($e.PSObject.Properties.Name -contains 'StartedAt') {
+            try { $startedAt = [datetime]::Parse([string]$e.StartedAt) } catch { $startedAt = $null }
+        }
+        $isFresh = $startedAt -and ((Get-Date) - $startedAt).TotalSeconds -lt 60
+
+        $port = 0
+        if ($e.PSObject.Properties.Name -contains 'Port') { $port = [int]$e.Port }
+
+        # 三种情况都保留：
+        #   1. 端口还由这个 PID 监听（活着）
+        #   2. 刚登记不久（可能还没开始监听）
+        #   3. 端口根本没人监听，但也无法确认它死了 —— 宁可多留一条，
+        #      下次启动时 Register-DshInstance 会按 PID 覆盖，不会堆积。
+        # 只有「端口被别的 PID 占着」才能确定这个实例已经不在了。
+        $portTakenByOther = ($port -gt 0) -and $listening.ContainsKey($port) -and ($listening[$port] -ne $pid_)
+        $stillListening = ($port -gt 0) -and $listening.ContainsKey($port) -and ($listening[$port] -eq $pid_)
+
+        if ($stillListening -or $isFresh -or (-not $portTakenByOther)) { $alive += $e }
+    }
+
+    try {
+        $dir = Split-Path $path -Parent
+        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        if ($alive.Count -eq 0) {
+            Remove-Item $path -Force -ErrorAction SilentlyContinue
+        }
+        else {
+            ConvertTo-Json -InputObject @($alive) -Depth 5 | Set-Content -Path $path -Encoding UTF8
+        }
+    }
+    catch { }
+}
+
+function Register-DshInstance {
+    <#
+        启动成功后登记一个实例。
+
+        #>
+    param(
+        [Parameter(Mandatory)][int]$ProcessId,
+        [Parameter(Mandatory)][int]$Port,
+        # 参数名不能叫 Home：$HOME 是只读自动变量，变量名不区分大小写，
+        # 绑定 -Home 会直接报 "Cannot overwrite variable Home"。
+        [string]$LauncherHome = '',
+        [string]$DshHome = ''
+    )
+
+    $entries = @(Get-DshInstanceRegistry | Where-Object { $_.ProcessId -ne $ProcessId })
+    $entries += [pscustomobject]@{
+        ProcessId = $ProcessId
+        Port      = $Port
+        Home      = $LauncherHome
+        DshHome   = $DshHome
+        StartedAt = (Get-Date).ToString('o')
+    }
+    Save-DshInstanceRegistry -Entries $entries
+}
+
+function Unregister-DshInstance {
+    <#
+        停止成功后移除登记。
+    #>
+    param([Parameter(Mandatory)][int]$ProcessId)
+
+    $entries = @(Get-DshInstanceRegistry | Where-Object { $_.ProcessId -ne $ProcessId })
+    Save-DshInstanceRegistry -Entries $entries
+}
+
+function Get-ProcessCommandLine {
+    <#
+        取进程命令行，用来判断它是不是 DSH。
+
+        优先 CIM（最准）；CIM 不可用时退回 PowerShell 的 Path 属性，
+        只能拿到可执行文件路径，判定会宽松一些——宁可漏判成“不是 DSH”
+        而拒绝终止，也不能误杀用户的别的程序。
+    #>
+    param([Parameter(Mandatory)][int]$ProcessId)
+
+    try {
+        $info = Get-CimInstance Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction Stop
+        if ($info -and $info.CommandLine) { return [string]$info.CommandLine }
+    }
+    catch { }
+
+    try {
+        $p = Get-Process -Id $ProcessId -ErrorAction Stop
+        return [string]$p.Path
+    }
+    catch { }
+
+    return ''
+}
+
+function Test-DshCommandLine {
+    <#
+        命令行是否属于一个 dsh web 实例。
+        同时要求出现 dsh 标识与 web/bin.js 入口，避免把 dsh 的其它子命令
+        或恰好名字里带 dsh 的程序当成服务进程。
+    #>
+    param([string]$CommandLine)
+
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) { return $false }
+    return ($CommandLine -match 'dsh' -and $CommandLine -match '(web|lib[\\/]bin\.js|@deepseek-ai[\\/]dsh)')
+}
+
+function Get-DshInstances {
+    <#
+        枚举本机所有正在运行的 DSH Web 实例。
+
+        多开之后同时可能有好几个，所以这里返回列表而不是单个。
+        每个实例带上端口、PID、命令行，调用方据此显示和终止。
+    #>
+    $map = Get-ListeningMap
+    if ($map.Count -eq 0) { return @() }
+
+    # 我们启动过的实例有记录，优先用它判断归属。
+    # 这条路径不依赖 CIM/命令行，在受限环境里也能认出自己的实例。
+    $registry = Get-DshInstanceRegistry
+
+    $instances = @()
+    $seen = @{}
+
+    foreach ($port in ($map.Keys | Sort-Object)) {
+        $procId = $map[$port]
+        if ($seen.ContainsKey($procId)) {
+            # 同一个进程监听多个端口（DSH 会开 inspector 端口），
+            # 归并到主实例上，只把端口追加进去。
+            $existing = $instances | Where-Object { $_.ProcessId -eq $procId } | Select-Object -First 1
+            if ($existing) { $existing.Ports += $port }
+            continue
+        }
+
+        $cmdLine = Get-ProcessCommandLine -ProcessId $procId
+        $registered = $registry | Where-Object { $_.ProcessId -eq $procId } | Select-Object -First 1
+        $isDsh = (Test-DshCommandLine -CommandLine $cmdLine) -or [bool]$registered
+        if (-not $isDsh) { continue }
+
+        $seen[$procId] = $true
+        $name = ''
+        try { $name = (Get-Process -Id $procId -ErrorAction Stop).ProcessName } catch { $name = 'node' }
+
+        $startTime = $null
+        $memoryMb = 0
+        try {
+            $pr = Get-Process -Id $procId -ErrorAction Stop
+            $startTime = $pr.StartTime
+            $memoryMb = [math]::Round($pr.WorkingSet64 / 1MB)
+        }
+        catch { }
+
+        $instances += [pscustomobject]@{
+            ProcessId   = $procId
+            Name        = $name
+            Ports       = @($port)
+            Port        = $port
+            CommandLine = $cmdLine
+            Home        = if ($registered) { $registered.Home } else { '' }
+            Registered  = [bool]$registered
+            StartTime   = $startTime
+            MemoryMb    = $memoryMb
+            IsDsh       = $true
+        }
+    }
+
+    return @($instances | Sort-Object -Property Port)
+}
+
 function Get-PortOwner {
+    <#
+        单个端口的占用者。端口空闲返回 $null。
+        保留这个轻量接口给只需要判断“端口有没有被占”的调用方。
+    #>
     param([Parameter(Mandatory)][int]$Port)
 
-    $connections = $null
-    try {
-        $connections = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
-    }
-    catch { $connections = $null }
+    $map = Get-ListeningMap
+    if (-not $map.ContainsKey($Port)) { return $null }
 
-    if (-not $connections) { return $null }
+    $procId = $map[$Port]
+    $cmdLine = Get-ProcessCommandLine -ProcessId $procId
 
-    $ownerId = @($connections)[0].OwningProcess
-    $process = Get-Process -Id $ownerId -ErrorAction SilentlyContinue
-    if (-not $process) { return $null }
-
-    $commandLine = ''
-    try {
-        $info = Get-CimInstance Win32_Process -Filter "ProcessId = $ownerId" -ErrorAction SilentlyContinue
-        if ($info) { $commandLine = [string]$info.CommandLine }
-    }
-    catch { $commandLine = '' }
+    $name = ''
+    try { $name = (Get-Process -Id $procId -ErrorAction Stop).ProcessName } catch { $name = '未知' }
 
     [pscustomobject]@{
-        ProcessId   = $ownerId
-        Name        = $process.ProcessName
-        CommandLine = $commandLine
-        IsDsh       = ($commandLine -match 'dsh' -and $commandLine -match '(web|lib[\\/]bin\.js|@deepseek-ai[\\/]dsh)')
+        ProcessId   = $procId
+        Name        = $name
+        CommandLine = $cmdLine
+        IsDsh       = (Test-DshCommandLine -CommandLine $cmdLine)
     }
 }
 
-function Stop-DshOnPort {
+function Test-PortFree {
+    <#
+        端口是否可用。先看 netstat 的监听表，再实际 connect 一次兜底
+        （有些程序监听在别的地址族上，netstat 的 -p TCP 可能漏掉）。
+    #>
     param([Parameter(Mandatory)][int]$Port)
 
-    $owner = Get-PortOwner -Port $Port
-    if (-not $owner) { return $false }
+    $map = Get-ListeningMap
+    if ($map.ContainsKey($Port)) { return $false }
 
-    if (-not $owner.IsDsh) {
-        throw "端口 $Port 被 $($owner.Name) (PID $($owner.ProcessId)) 占用，但它看起来不是 DSH 进程，已停止操作以免误杀。请手动处理或换端口（-Port）。"
+    $client = $null
+    try {
+        $client = New-Object System.Net.Sockets.TcpClient
+        $client.Connect('127.0.0.1', $Port)
+        return $false
     }
-
-    Write-Note "停止端口 $Port 上的旧 DSH 进程 (PID $($owner.ProcessId))"
-    try { Stop-Process -Id $owner.ProcessId -Force -ErrorAction Stop } catch {
-        throw "无法停止 PID $($owner.ProcessId)：$($_.Exception.Message)"
-    }
-
-    # 等端口真正释放
-    for ($i = 0; $i -lt 40; $i++) {
-        Start-Sleep -Milliseconds 150
-        if (-not (Get-PortOwner -Port $Port)) { return $true }
-    }
-
-    throw "端口 $Port 在停止进程后仍被占用。"
+    catch { return $true }
+    finally { if ($client) { $client.Close() } }
 }
+
+function Find-FreePort {
+    <#
+        从起始端口往后找第一个空闲端口，用于多开。
+        找到 $MaxTries 个都还占着就放弃，避免无限循环。
+    #>
+    param(
+        [Parameter(Mandatory)][int]$StartPort,
+        [int]$MaxTries = 20
+    )
+
+    for ($i = 0; $i -lt $MaxTries; $i++) {
+        $candidate = $StartPort + $i
+        if (Test-PortFree -Port $candidate) { return $candidate }
+    }
+
+    return 0
+}
+
+function Stop-DshProcess {
+    <#
+        按 PID 精确终止一个 DSH 实例。
+
+        多开之后不能再「按端口停」——同一个端口可能属于任意一个实例，
+        而且终止一个不该影响其他实例。这里只认 PID。
+    #>
+    param([Parameter(Mandatory)][int]$ProcessId)
+
+    # 两条路证明它确实是我们的实例，任一成立即可：
+    #   1. 命令行里带 dsh web 标识（需要 CIM）
+    #   2. 是我们自己登记过的 PID（不需要任何系统接口）
+    $cmdLine = Get-ProcessCommandLine -ProcessId $ProcessId
+    $registered = @(Get-DshInstanceRegistry | Where-Object { $_.ProcessId -eq $ProcessId }).Count -gt 0
+    if (-not (Test-DshCommandLine -CommandLine $cmdLine) -and -not $registered) {
+        throw "PID $ProcessId 看起来不是 DSH 进程，已停止操作以免误杀。"
+    }
+
+    try {
+        Stop-Process -Id $ProcessId -Force -ErrorAction Stop
+    }
+    catch {
+        throw "无法停止 PID $ProcessId：$($_.Exception.Message)"
+    }
+
+    # 从登记表里移除，避免残留记录影响下次判断。
+    Unregister-DshInstance -ProcessId $ProcessId
+
+    # 等进程真正消失。
+    # 判据同样不用 Get-Process（受限环境下对活进程也可能返回空），
+    # 而是看 netstat 里还有没有这个 PID 在监听。
+    for ($i = 0; $i -lt 40; $i++) {
+        Start-Sleep -Milliseconds 200
+        $map = Get-ListeningMap
+        $stillThere = @($map.Values | Where-Object { $_ -eq $ProcessId }).Count -gt 0
+        if (-not $stillThere) { return $true }
+    }
+
+    throw "PID $ProcessId 在停止后仍然存在。"
+}
+
 
 # ---------------------------------------------------------------------------
 # 启动服务
@@ -948,6 +1887,7 @@ function Start-DshWebServer {
         [Parameter(Mandatory)][string]$BinPath,
         [Parameter(Mandatory)][int]$Port,
         [Parameter(Mandatory)][string]$Workspace,
+        [string]$DshHome = '',
         [int]$WaitSeconds = 90
     )
 
@@ -968,7 +1908,22 @@ function Start-DshWebServer {
         PassThru               = $true
     }
 
-    $process = Start-Process @startArgs
+    # Start-Process 没法给子进程单独设环境变量，但子进程会继承父进程的。
+    # 这里临时改本进程的 DSH_HOME，启动后立刻还原，效果一样且不碰
+    # BeginOutputReadLine（那个在 5.1 下会让进程静默退出，见 CONTRIBUTING）。
+    $previousDshHome = $env:DSH_HOME
+    $hadPreviousDshHome = Test-Path Env:\DSH_HOME
+    try {
+        if (-not [string]::IsNullOrWhiteSpace($DshHome)) {
+            $env:DSH_HOME = $DshHome
+        }
+        $process = Start-Process @startArgs
+    }
+    finally {
+        if ($hadPreviousDshHome) { $env:DSH_HOME = $previousDshHome }
+        else { Remove-Item Env:\DSH_HOME -ErrorAction SilentlyContinue }
+    }
+
     Write-Note "日志: $stdoutLog"
 
     $url = $null
@@ -1006,6 +1961,87 @@ function Start-DshWebServer {
     }
 }
 
+function Get-DshHomeChoices {
+    <#
+        算出可用的数据目录策略。
+
+        DSH 自己的规则是：显式配置 > $DSH_HOME > ~\.dsh。
+        多开时用户可能希望每个实例用独立的会话/插件配置，也可能希望共用，
+        所以两种都提供，启动时让用户选。
+    #>
+    $shared = Join-Path $env:USERPROFILE '.dsh'
+    $isolated = Join-Path $script:DshLauncher.Home '.dsh'
+
+    return @(
+        [pscustomobject]@{
+            Key   = 'S'
+            Mode  = 'shared'
+            Label = '共用'
+            Path  = $shared
+            Desc  = '所有实例共享会话与插件配置（默认）'
+        },
+        [pscustomobject]@{
+            Key   = 'I'
+            Mode  = 'isolated'
+            Label = '独立'
+            Path  = $isolated
+            Desc  = "只给当前目录用，适合多开做隔离测试"
+        }
+    )
+}
+
+function Select-DshHome {
+    <#
+        启动时询问数据目录策略。非交互或 -Yes 时返回共用（保持原行为）。
+        返回选中的路径；空串表示不设 DSH_HOME，交给 DSH 自己决定。
+    #>
+    param([switch]$Yes, [string]$Preferred = '')
+
+    if ($Yes -or -not (Test-InteractiveConsole)) { return '' }
+
+    $choices = Get-DshHomeChoices
+
+    # 只有在“多开场景”下才值得问：要么已经跑着别的实例，要么当前目录
+    # 本身就是 -a…-z 实例目录。单实例首次启动保持原来的静默行为，
+    # 不给用户凭空加一步。
+    $isInstanceDir = ((Split-Path $script:DshLauncher.Home -Leaf) -match '-[a-z]$')
+    $hasOtherInstances = (@(Get-DshInstances).Count -gt 0)
+    if (-not $isInstanceDir -and -not $hasOtherInstances) { return '' }
+
+    Write-Host ''
+    Write-Host '  数据目录' -ForegroundColor Cyan
+    Write-Host ''
+    foreach ($c in $choices) {
+        Write-Host ("    [{0}]  {1}：{2}" -f $c.Key, $c.Label, $c.Path) -ForegroundColor White
+        Write-Host ("         {0}" -f $c.Desc) -ForegroundColor DarkGray
+    }
+    Write-Host ''
+    Write-Host '    按字母键选择，[回车] 用共用' -ForegroundColor DarkGray
+
+    while ($true) {
+        $choice = Read-MenuKey -Prompt '  请按键：'
+        Write-Host ''
+
+        if ([string]::IsNullOrEmpty($choice)) { return '' }
+
+        foreach ($c in $choices) {
+            if ($choice -eq $c.Key) {
+                if ($c.Mode -eq 'isolated') {
+                    if (-not (Test-Path $c.Path)) {
+                        New-Item -ItemType Directory -Path $c.Path -Force | Out-Null
+                    }
+                    Write-Ok "使用独立数据目录 $($c.Path)"
+                    return $c.Path
+                }
+                Write-Ok '使用共用数据目录'
+                return ''
+            }
+        }
+
+        Write-Warn2 "无效选项：$choice（可用 S / I）"
+    }
+}
+
 function Open-DshUrl {
     param([Parameter(Mandatory)][string]$Url)
 
@@ -1022,6 +2058,263 @@ function Open-DshUrl {
 # ---------------------------------------------------------------------------
 # 启动器自身：桌面快捷方式
 # ---------------------------------------------------------------------------
+
+function Test-LauncherAtRecommendedHome {
+    <#
+        当前是不是在推荐位置运行。
+
+        “推荐位置”现在是一个家族：dsh-launcher、dsh-launcher-a …
+        dsh-launcher-z，用于多开。只要在这个家族里就不再迁移。
+    #>
+    $home_ = $script:DshLauncher.Home
+    if (Test-SamePath $home_ $script:DshLauncher.RecommendedHome) { return $true }
+
+    $parent = Split-Path $script:DshLauncher.RecommendedHome -Parent
+    if (-not (Test-SamePath (Split-Path $home_ -Parent) $parent)) { return $false }
+
+    return ((Split-Path $home_ -Leaf) -match '^dsh-launcher(-[a-z])?$')
+}
+
+function Get-ExistingLauncherHomes {
+    <#
+        列出文档目录下所有已存在的启动器目录（含 -a … -z 后缀）。
+        用于目录冲突时让用户选择“用现有的”还是“新建一个”。
+    #>
+    $parent = Split-Path $script:DshLauncher.RecommendedHome -Parent
+    if (-not (Test-Path $parent)) { return @() }
+
+    $result = @()
+    try {
+        foreach ($dir in [System.IO.Directory]::GetDirectories($parent)) {
+            $leaf = Split-Path $dir -Leaf
+            if ($leaf -notmatch '^dsh-launcher(-[a-z])?$') { continue }
+            if (-not (Test-Path (Join-Path $dir 'dsh-common.ps1'))) { continue }
+
+            $ver = ''
+            try {
+                $text = [System.IO.File]::ReadAllText((Join-Path $dir 'dsh-common.ps1'), [System.Text.Encoding]::UTF8)
+                $m = [regex]::Match($text, "Version\s*=\s*'([0-9]+\.[0-9]+\.[0-9]+[^']*)'")
+                if ($m.Success) { $ver = $m.Groups[1].Value }
+            }
+            catch { }
+
+            $hasRuntime = Test-Path (Join-Path $dir 'runtime\node_modules\@deepseek-ai\dsh\package.json')
+            $result += [pscustomobject]@{
+                Path       = $dir
+                Name       = $leaf
+                Version    = $ver
+                HasRuntime = $hasRuntime
+            }
+        }
+    }
+    catch { }
+
+    return @($result | Sort-Object -Property Name)
+}
+
+function Get-NextLauncherHome {
+    <#
+        找一个还没被占用的实例目录名：dsh-launcher-a、-b … -z。
+        全占了返回空串，由调用方决定怎么办。
+    #>
+    $parent = Split-Path $script:DshLauncher.RecommendedHome -Parent
+    for ($code = 97; $code -le 122; $code++) {
+        $suffix = [string][char]$code
+        $candidate = Join-Path $parent ("dsh-launcher-$suffix")
+        if (-not (Test-Path $candidate)) { return $candidate }
+    }
+    return ''
+}
+
+function Copy-LauncherFiles {
+    <#
+        把受管脚本从 $Source 复制到 $Target。
+        只碰脚本，绝不动 runtime / logs / workspace / state.json。
+        返回成功复制的文件数。
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Source,
+        [Parameter(Mandatory)][string]$Target
+    )
+
+    if (-not (Test-Path $Target)) { New-Item -ItemType Directory -Path $Target -Force | Out-Null }
+
+    $copied = 0
+    foreach ($name in $script:LauncherManagedFiles) {
+        $src = Join-Path $Source $name
+        if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { continue }
+        Copy-Item -LiteralPath $src -Destination (Join-Path $Target $name) -Force -ErrorAction Stop
+        $copied++
+    }
+    return $copied
+}
+
+function Test-LauncherHomeUsable {
+    <#
+        目录里四个关键文件都在，才算一个能跑的启动器目录。
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+
+    foreach ($name in @('dsh-common.ps1', 'dsh-launcher.ps1', 'dsh-launcher.cmd', 'start-dsh.ps1')) {
+        if (-not (Test-Path (Join-Path $Path $name))) { return $false }
+    }
+    return $true
+}
+
+function Select-LauncherHome {
+    <#
+        决定这次从哪个目录跑。
+
+        场景（用户要的多开）：
+          * 已经在 dsh-launcher / dsh-launcher-x 里 -> 就地不动。
+          * 目标目录不存在 -> 直接建过去。
+          * 目标已存在 -> 问用户：用现有的更新，还是新建 dsh-launcher-a/b/... 装一个。
+
+        返回值：
+          [pscustomobject]@{ Path; Action; Cleanup }
+          Path 为空表示放弃迁移，就地继续。
+          Action: none / moved / reuse / new
+    #>
+    param([switch]$Quiet, [switch]$Yes)
+
+    $result = [pscustomobject]@{ Path = ''; Action = 'none'; Cleanup = $false }
+
+    if (Test-LauncherAtRecommendedHome) { return $result }
+
+    $source = $script:DshLauncher.Home
+    $primary = $script:DshLauncher.RecommendedHome
+
+    # 源目录在目标里面（或反之）时搬了会自己套自己。
+    if ($primary.StartsWith($source.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { return $result }
+
+    # ----- 目标不存在：直接搬过去 -----
+    if (-not (Test-Path $primary)) {
+        if (-not $Quiet) {
+            Write-Step '迁移到固定位置'
+            Write-Note "从 $source"
+            Write-Note "到 $primary"
+        }
+        try {
+            $n = Copy-LauncherFiles -Source $source -Target $primary
+            if ($n -eq 0 -or -not (Test-LauncherHomeUsable -Path $primary)) {
+                if (-not $Quiet) { Write-Warn2 '迁移未完成，就地继续' }
+                return $result
+            }
+            $result.Path = $primary
+            $result.Action = 'moved'
+            $result.Cleanup = $true
+            if (-not $Quiet) { Write-Ok "已迁移 $n 个脚本文件" }
+            return $result
+        }
+        catch {
+            if (-not $Quiet) { Write-Warn2 "迁移失败，就地继续：$($_.Exception.Message)" }
+            return $result
+        }
+    }
+
+    # ----- 目标已存在：让用户选 -----
+    $existing = Get-ExistingLauncherHomes
+    $primaryInfo = $existing | Where-Object { Test-SamePath $_.Path $primary } | Select-Object -First 1
+    $primaryVersion = if ($primaryInfo) { $primaryInfo.Version } else { '' }
+
+    if (-not $Quiet) {
+        Write-Host ''
+        Write-Host '  检测到已有启动器目录' -ForegroundColor Cyan
+        Write-Host ''
+        foreach ($e in $existing) {
+            $mark = if (Test-SamePath $e.Path $primary) { '（主目录）' } else { '' }
+            $rt = if ($e.HasRuntime) { '已装 DSH' } else { '未装 DSH' }
+            $verText = if ($e.Version) { $e.Version } else { '?' }
+            Write-Host ("    {0,-18} v{1,-10} {2} {3}" -f $e.Name, $verText, $rt, $mark) -ForegroundColor White
+        }
+        Write-Host ''
+    }
+
+    # -Yes 或非交互时按默认走：目标版本不低就用它，否则覆盖。
+    if ($Yes -or -not (Test-InteractiveConsole)) {
+        $cmp = if ($primaryVersion) { Compare-Semver $primaryVersion $script:DshLauncher.Version } else { -1 }
+        if ($cmp -ge 0) {
+            if (-not $Quiet) { Write-Ok "沿用现有目录（v$primaryVersion）" }
+            $result.Path = $primary
+            $result.Action = 'reuse'
+            return $result
+        }
+        try {
+            $n = Copy-LauncherFiles -Source $source -Target $primary
+            if ($n -gt 0 -and (Test-LauncherHomeUsable -Path $primary)) {
+                if (-not $Quiet) { Write-Ok "已用当前版本覆盖 $n 个脚本文件" }
+                $result.Path = $primary
+                $result.Action = 'moved'
+                $result.Cleanup = $true
+            }
+        }
+        catch {
+            if (-not $Quiet) { Write-Warn2 "覆盖失败，就地继续：$($_.Exception.Message)" }
+        }
+        return $result
+    }
+
+    Write-Host '    [U] 用现有目录更新    [N] 新建实例目录    [Q] 取消迁移' -ForegroundColor DarkGray
+    Write-Host ''
+
+    while ($true) {
+        $choice = Read-MenuKey -Prompt '  请按键：'
+        Write-Host ''
+        if ([string]::IsNullOrEmpty($choice)) { return $result }
+
+        if ($choice -eq 'Q') {
+            Write-Note '已取消迁移，就地继续。'
+            return $result
+        }
+
+        if ($choice -eq 'U') {
+            $cmp = if ($primaryVersion) { Compare-Semver $primaryVersion $script:DshLauncher.Version } else { -1 }
+            if ($cmp -ge 0) {
+                Write-Ok "沿用现有目录（v$primaryVersion，不低于当前）"
+                $result.Path = $primary
+                $result.Action = 'reuse'
+                return $result
+            }
+            try {
+                $n = Copy-LauncherFiles -Source $source -Target $primary
+                if ($n -gt 0 -and (Test-LauncherHomeUsable -Path $primary)) {
+                    Write-Ok "已更新 $n 个脚本文件到现有目录"
+                    $result.Path = $primary
+                    $result.Action = 'moved'
+                    $result.Cleanup = $true
+                }
+                else {
+                    Write-Warn2 '更新未完成，就地继续'
+                }
+            }
+            catch { Write-Warn2 "更新失败：$($_.Exception.Message)" }
+            return $result
+        }
+
+        if ($choice -eq 'N') {
+            $newHome = Get-NextLauncherHome
+            if (-not $newHome) {
+                Write-Warn2 'dsh-launcher-a 到 -z 都被占用了，无法再新建'
+                continue
+            }
+            try {
+                $n = Copy-LauncherFiles -Source $source -Target $newHome
+                if ($n -eq 0 -or -not (Test-LauncherHomeUsable -Path $newHome)) {
+                    Write-Warn2 '新建目录未完成，就地继续'
+                    return $result
+                }
+                Write-Ok "已新建实例目录 $(Split-Path $newHome -Leaf)"
+                $result.Path = $newHome
+                $result.Action = 'new'
+                $result.Cleanup = $true
+            }
+            catch { Write-Warn2 "新建失败：$($_.Exception.Message)" }
+            return $result
+        }
+
+        Write-Warn2 "无效选项：$choice（可用 U / N / Q）"
+    }
+}
 
 function Get-DesktopShortcutPath {
     <#
@@ -1124,6 +2417,86 @@ function Unblock-LauncherFiles {
     return $count
 }
 
+function Invoke-LauncherRelocate {
+    <#
+        迁移入口：需要的话把启动器搬到 文档\dsh-launcher（或 -a…-z 实例目录），
+        然后在**同一个进程里**接续执行，不中断。
+
+        为什么可以原地接续而不是重启：dot-source 时 $PSScriptRoot 指向被加载
+        脚本自身的位置（已实测）。所以搬完之后重新 dot-source 新位置的
+        dsh-common.ps1，$script:DshLauncher 里所有路径就会重新按新目录算出来，
+        当前进程直接接着往下跑即可。
+
+        这解决了 v1.1.0 的问题：那时迁移完会起一个新的 cmd 进程就退出，
+        用户看到窗口一闪、或者原窗口报错中断。
+
+        返回 $true 表示「路径已切换，调用方应当**继续**执行」（不是退出）。
+        返回 $false 表示没搬家，照常继续。
+    #>
+    param(
+        [switch]$Quiet,
+        [switch]$Yes
+    )
+
+    $decision = Select-LauncherHome -Quiet:$Quiet -Yes:$Yes
+    if (-not $decision.Path) { return $false }
+
+    $target = $decision.Path
+    $commonPath = Join-Path $target 'dsh-common.ps1'
+    if (-not (Test-Path $commonPath)) {
+        if (-not $Quiet) { Write-Warn2 "新位置缺少 dsh-common.ps1，就地继续" }
+        return $false
+    }
+
+    # 源目录先不删，切换完之后再处理。
+    #
+    # 为什么不能现在删：当前进程的工作目录就在源目录里（用户双击 .cmd 时
+    # cmd 的 cwd 是脚本所在目录），Windows 不允许删除正被作为工作目录的
+    # 文件夹，实测会报 "because it is in use"。所以先记下来，等切换完成、
+    # 把工作目录挪走之后再删。
+    $cleanupSource = ''
+    if ($decision.Cleanup) {
+        $candidate = $script:DshLauncher.Home
+        if (-not (Test-SamePath $candidate $target) -and (Test-Path $candidate)) {
+            $cleanupSource = $candidate
+        }
+    }
+
+    # 重新加载新位置的公共库：$PSScriptRoot 会变成新目录，
+    # $script:DshLauncher 等路径常量全部重新计算。
+    try {
+        . $commonPath
+    }
+    catch {
+        if (-not $Quiet) { Write-Warn2 "切换到新位置失败，就地继续：$($_.Exception.Message)" }
+        return $false
+    }
+
+    if (-not $Quiet) {
+        Write-Ok "当前目录已切换到 $target"
+    }
+
+    # 切换完成后清理源目录：先把工作目录挪开，否则删不掉。
+    if ($cleanupSource) {
+        try {
+            $currentLocation = (Get-Location).Path
+            if ($currentLocation.StartsWith($cleanupSource.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -or
+                (Test-SamePath $currentLocation $cleanupSource)) {
+                Set-Location $target
+            }
+            Remove-Item -LiteralPath $cleanupSource -Recurse -Force -ErrorAction Stop
+            if (-not $Quiet) { Write-Note "已清理源目录 $cleanupSource" }
+        }
+        catch {
+            if (-not $Quiet) {
+                Write-Warn2 "源目录未能自动删除（可能仍被占用），可手动删除：$cleanupSource"
+            }
+        }
+    }
+
+    return $true
+}
+
 # ---------------------------------------------------------------------------
 # 启动器自身：版本与自更新
 # ---------------------------------------------------------------------------
@@ -1136,6 +2509,7 @@ $script:LauncherManagedFiles = @(
     'status-dsh.ps1',
     'update-dsh.ps1',
     'stop-dsh.ps1',
+    'build-release.ps1',
     'README.md',
     'CHANGELOG.md',
     'CONTRIBUTING.md',

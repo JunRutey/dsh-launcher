@@ -8,7 +8,7 @@
 dsh-launcher/
 ├── dsh-launcher.cmd      双击入口（纯 ASCII，只负责选 PowerShell 并转发参数）
 ├── dsh-launcher.ps1      菜单主体
-├── dsh-common.ps1        公共库：semver、npm 调用、端口、快捷方式、自更新
+├── dsh-common.ps1        公共库：semver、npm 调用、进度条、进程树、迁移、自更新
 ├── start-dsh.ps1         启动服务、解析 token URL、开浏览器
 ├── status-dsh.ps1        状态查看
 ├── update-dsh.ps1        更新 DSH 本体
@@ -138,6 +138,113 @@ if (-not [Console]::IsInputRedirected) {
 
 注意 `Read-Host` 也不是可靠的回退——stdin 指向空文件时它读到 EOF 后在部分宿主下同样不返回。宁可明确返回空串，让调用方决定退出。
 
+### 10. 关窗口杀不掉 npm —— 必须用 Job 对象
+
+只 `Kill()` cmd.exe 不会带走 node。npm 是 `cmd.exe` → `node` → 安装脚本的三层结构，实测关掉窗口后 node 仍在后台把 600 MB 下完。
+
+正确做法是把进程挂进带 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 Job 对象：
+
+```powershell
+Initialize-ProcessJobHelpers
+$job = [DshProcessJob.Job]::Create()
+$p = [System.Diagnostics.Process]::Start($psi)
+$null = [DshProcessJob.Job]::Assign($job, $p.Id)   # 必须立刻，别等
+```
+
+**Assign 要紧接着 Start 做。** 中间隔几百毫秒，node 已经派生出来并脱离了 Job，之后 Terminate 只杀得掉 cmd。
+
+不 Close 也没关系——PowerShell 进程一结束，句柄自动关闭，整棵树跟着结束。这正是「关窗口」能生效的原因。
+
+### 11. 进度条不能只看 runtime
+
+npm 分两段写盘：先下载 tarball 到 `_cacache`，全部下完才开始解压到 `--prefix`。只量 runtime 目录，整个下载阶段会一直是 0%。
+
+必须两处一起算，而且**要扣掉基线**——cache 里本来就有上一次的包（实测 257 MB），不扣的话一开局就显示 37%：
+
+```powershell
+$baseline = Get-DirectorySizeBytes $runtime
+$baseline += Get-DirectorySizeBytes (Get-NpmCachePath)
+```
+
+### 12. 目录体积要用原生遍历
+
+进度条每 2 秒采一次样，4.2 万文件的 runtime 目录实测：
+
+| 方式 | 耗时 |
+|---|---|
+| `Get-ChildItem -Recurse` | 6.6 秒 |
+| `[IO.Directory]::EnumerateFiles` | 15 秒 |
+| `FindFirstFileEx`（本仓库用的） | 0.7 秒 |
+
+用前两个会自己把自己卡住，还和 npm 抢磁盘 IO，反而拖慢安装。`Add-Type` 冷启动在 5.1 下要 3 秒，所以 `Install-DshVersion` 会在进循环前先热身一次。
+
+### 13. `([char]'A'..[char]'Z')` 得到的是数字
+
+PowerShell 把 char 区间当 ASCII 码数值区间处理，结果是 `65666...90` 这样的数字串，不是字母。生成字母表必须显式按码点：
+
+```powershell
+for ($code = 65; $code -le 90; $code++) { $labels += [string][char]$code }
+```
+
+### 14. `Set-StrictMode -Version Latest` 下读未赋值变量会抛错
+
+公共库顶部开了 StrictMode，进度条那些跨函数复用的状态变量必须先在文件顶部初始化：
+
+```powershell
+$script:__npmCachePath = ''
+$script:__lastBytes = $null
+```
+
+### 15. `$Home` 是只读自动变量，不能当参数名
+
+```powershell
+# XX 绑定 -Home 会报 Cannot overwrite variable Home
+param([string]$Home)
+```
+
+变量名不区分大小写，`$Home` 与 `$HOME` 是同一个。参数名改用 `$LauncherHome`。
+
+### 16. 迁移后不能靠重启新进程「接续」
+
+v1.1.0 的做法是搬完文件后起一个新的 `cmd` 进程然后原进程退出，用户看到的是窗口一闪或者原窗口报错中断。
+
+正确做法是**在同一个进程里重新 dot-source 新位置的公共库**：
+
+```powershell
+. (Join-Path $target 'dsh-common.ps1')
+```
+
+已实测：dot-source 时 `$PSScriptRoot` 指向被加载脚本自身的位置，所以 `$script:DshLauncher` 里所有按 `$PSScriptRoot` 算出来的路径会全部重新指向新目录，当前进程直接接着往下跑即可。
+
+### 17. 删源目录前必须先挪开工作目录
+
+用户双击 `.cmd` 时，当前工作目录就是脚本所在目录。Windows 不允许删除正被当作工作目录的文件夹：
+
+```
+Cannot remove the item ... because it is in use
+```
+
+所以清理源目录前先 `Set-Location $target`。
+
+### 18. 判断进程存活不要用 `Get-Process -Id`
+
+实测在受限环境里，一个明明在监听端口的进程，`Get-Process -Id` 会返回空，`Process.HasExited` 也会报 `True`。拿它判生死会把活着的实例误删或误判。
+
+可靠的做法是看 `netstat` 里这个 PID 还在不在监听：
+
+```powershell
+$map = Get-ListeningMap
+$stillThere = @($map.Values | Where-Object { $_ -eq $ProcessId }).Count -gt 0
+```
+
+### 19. 实例归属要有不依赖系统接口的兜底
+
+判断「这个 PID 是不是我们的 DSH」最准的是命令行，但命令行依赖 CIM。CIM 不可用时只剩可执行文件路径，无法区分。
+
+所以启动成功后写一份实例登记表（`~/.dsh/launcher-instances.json`），记 PID、端口、目录。停止时两条路任一成立即可：命令行匹配，或登记表里有这个 PID。
+
+登记表的清理要保守：只有「端口被别的 PID 占着」才能确定实例不在了，其余情况宁可多留一条。
+
 ## 自更新是怎么工作的
 
 拆成两段：
@@ -152,6 +259,36 @@ if (-not [Console]::IsInputRedirected) {
 **包结构约定：** 顶层是 `<仓库名>-<版本>\`，和 GitHub 自动生成的 archive 一致。解压逻辑会剥掉这一层，所以两种来源走同一套代码。
 
 **资产命名：** `*-src.zip`。自更新按这个模式匹配。
+
+## 首次运行会搬家
+
+脚本不在 `文档\dsh-launcher` 时，`Move-LauncherToRecommendedHome` 会把它搬过去，然后 `Invoke-LauncherRelocate` 用目标位置的 `.cmd` 重启一份新进程，原进程退出。
+
+**为什么不就地改路径继续跑：** `$script:DshLauncher` 全是按 `$PSScriptRoot` 算出来的，就地改它等于让同一个进程里两套路径并存，之后每处都要判断该用哪套。重启一份最省事。
+
+**只搬受管脚本**（`$LauncherManagedFiles`），绝不碰 `runtime\`、`logs\`、`workspace\`、`state.json`——那是用户数据和几百 MB 的运行时。
+
+**目标已存在时按版本号决策**：目标不比当前旧就直接用目标（不用旧脚本盖掉新脚本），只有目标更旧才覆盖脚本。`runtime` 与 `state.json` 两种情况都保留。
+
+**删源目录**是用户明确选择的行为，前提是目标目录四个关键文件（`dsh-common.ps1`、`dsh-launcher.ps1`、`dsh-launcher.cmd`、`start-dsh.ps1`）都在。缺任何一个都保留源目录。
+
+开发调试时用 `-NoRelocate` 跳过整段逻辑。
+
+## 多开是怎么实现的
+
+**目录家族。** 一个「推荐位置」其实是一个家族：`dsh-launcher`、`dsh-launcher-a` … `dsh-launcher-z`。`Test-LauncherAtRecommendedHome` 认整个家族，所以 `-a` 目录不会被当成「需要迁移」再搬一次。
+
+**端口。** 启动时 `Test-PortFree` 判断，被占就 `Find-FreePort` 往后找。不再杀已有实例——这正是多开的前提。
+
+**实例识别。** 三层依据，从准到宽：
+
+1. 实例登记表（`~/.dsh/launcher-instances.json`）——自己写的，不依赖任何系统接口
+2. 进程命令行匹配 `dsh` + `web|bin.js`——需要 CIM
+3. `netstat` 的端口→PID 映射——用来确认存活，不判断归属
+
+**停止。** 只认 PID。`stop-dsh.ps1` 在只有一个实例时直接停，多个时列出让用户单键选。
+
+**数据目录。** `Get-DshHomeChoices` 提供共用 `~/.dsh` 和实例独立两种，`Select-DshHome` 只在多开场景（已有别的实例，或当前目录是 `-x` 实例目录）才询问，单实例保持静默。`Start-DshWebServer` 通过临时设置 `$env:DSH_HOME` 再还原的方式把值传给子进程。
 
 ## 发版
 

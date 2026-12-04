@@ -15,6 +15,9 @@
 .PARAMETER Rest
     其余参数原样转发给子脚本。
 
+.PARAMETER NoRelocate
+    不迁移到 文档\dsh-launcher，就地运行。仅用于开发调试。
+
 .EXAMPLE
     .\dsh-launcher.ps1
 
@@ -25,6 +28,8 @@
 param(
     [ValidateSet('start', 'status', 'update', 'stop')]
     [string]$Action = '',
+
+    [switch]$NoRelocate,
 
     # 其余参数原样转发给子脚本，例如 start -NoBrowser / start -Port 3081。
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -66,12 +71,25 @@ function Invoke-DshAction {
 function Show-Menu {
     # 先取一次状态，把关键信息显示在菜单顶部。
     $version = Get-InstalledDshVersion
-    $owner = Get-PortOwner -Port $script:DshLauncher.DefaultPort
+    $instances = @(Get-DshInstances)
 
     $versionText = if ($version) { $version } else { '未安装' }
-    $serviceText = if (-not $owner) { '未运行' }
-                   elseif ($owner.IsDsh) { "运行中 (PID $($owner.ProcessId))" }
-                   else { "端口被 $($owner.Name) 占用" }
+
+    # 多开之后菜单顶部要能看出跑着几个实例。
+    if ($instances.Count -eq 0) {
+        $owner = Get-PortOwner -Port $script:DshLauncher.DefaultPort
+        $serviceText = if (-not $owner) { '未运行' } else { "端口被 $($owner.Name) 占用" }
+    }
+    elseif ($instances.Count -eq 1) {
+        $ports = ($instances[0].Ports | Sort-Object) -join ', '
+        $serviceText = "运行中 1 个 (端口 $ports)"
+    }
+    else {
+        $allPorts = ($instances | ForEach-Object { $_.Ports } | Sort-Object -Unique) -join ', '
+        $serviceText = "运行中 $($instances.Count) 个 (端口 $allPorts)"
+    }
+
+    $homeText = Split-Path $script:DshLauncher.Home -Leaf
 
     Write-Host ''
     Write-Host '  ┌────────────────────────────────────────────────┐' -ForegroundColor Cyan
@@ -80,13 +98,14 @@ function Show-Menu {
     Write-Host ''
     Write-Host "    版本  $versionText" -ForegroundColor Gray
     Write-Host "    服务  $serviceText" -ForegroundColor Gray
+    Write-Host "    目录  $homeText" -ForegroundColor Gray
     Write-Host ''
     Write-Host '  ─────────────────────────────────────────────────' -ForegroundColor DarkGray
     Write-Host ''
     Write-Host '    [S]  启动 DSH（自动打开浏览器）' -ForegroundColor White
     Write-Host '    [T]  查看当前状态' -ForegroundColor White
     Write-Host '    [U]  更新 DSH（从 npm）' -ForegroundColor White
-    Write-Host '    [P]  停止 DSH' -ForegroundColor White
+    Write-Host '    [P]  停止 DSH（多个实例时可选择）' -ForegroundColor White
     Write-Host ''
     Write-Host '    [C]  更新启动器自身' -ForegroundColor DarkGray
     Write-Host '    [Q]  退出' -ForegroundColor DarkGray
@@ -97,6 +116,12 @@ function Show-Menu {
 
 # 直接执行指定动作
 if ($Action) {
+    # 迁移到固定位置放在最前：搬完会在同一个进程里接续执行，
+    # 路径常量随之指向新目录，不需要重启，也不会中断。
+    if (-not $NoRelocate) {
+        $null = Invoke-LauncherRelocate -Yes:(-not (Test-InteractiveConsole))
+    }
+
     # 除 stop / status 外，其余动作都要求已安装；缺了就现装。
     #
     # update 是例外：它自身的职责就是"没有就装、有就升级"，而且带 -Check
@@ -115,12 +140,22 @@ if ($Action) {
     exit $code
 }
 
+# 首次运行先把启动器搬到固定位置，再谈安装。搬完继续跑，不重启。
+if (-not $NoRelocate) {
+    $null = Invoke-LauncherRelocate
+}
+
 # 首次运行：没有 DSH 就先装好，再进菜单
 try {
     $null = Install-DshIfMissing -Quiet:$false
 }
 catch {
-    Write-Fail $_.Exception.Message
+    if ($_.Exception.Message -like '*用户取消*') {
+        Write-Note '已取消安装。'
+    }
+    else {
+        Write-Fail $_.Exception.Message
+    }
     Write-Host ''
     Write-Note '安装未完成。修复问题后重新双击运行即可。'
     if ($env:DSH_LAUNCHER_NO_PAUSE -ne '1') { Wait-AnyKey -Prompt '按任意键关闭…' }

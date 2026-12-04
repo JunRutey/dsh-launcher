@@ -59,28 +59,40 @@ try {
     catch { Write-Warn2 $_.Exception.Message }
 
     # ----- 服务 -----------------------------------------------------------
-    Write-Step "服务状态（端口 $Port）"
-    $owner = Get-PortOwner -Port $Port
-    if (-not $owner) {
+    # 多开之后这里要列出所有实例，而不只是看默认端口。
+    Write-Step '服务状态'
+    $instances = @(Get-DshInstances)
+
+    if ($instances.Count -eq 0) {
         Write-Warn2 '未在运行'
+
+        # 端口被别的程序占着时额外提示一句，方便排查。
+        $owner = Get-PortOwner -Port $Port
+        if ($owner -and -not $owner.IsDsh) {
+            Write-Note "端口 $Port 被 $($owner.Name) (PID $($owner.ProcessId)) 占用"
+        }
     }
-    elseif ($owner.IsDsh) {
-        Write-Ok "运行中，PID $($owner.ProcessId)"
-        $proc = Get-Process -Id $owner.ProcessId -ErrorAction SilentlyContinue
-        if ($proc) {
-            $mem = [math]::Round($proc.WorkingSet64 / 1MB)
-            Write-Note "内存占用约 $mem MB"
+    elseif ($instances.Count -eq 1) {
+        $only = $instances[0]
+        $ports = ($only.Ports | Sort-Object) -join ', '
+        Write-Ok "运行中，PID $($only.ProcessId)，端口 $ports"
+        if ($only.MemoryMb -gt 0) { Write-Note "内存占用约 $($only.MemoryMb) MB" }
+        if ($only.StartTime) {
             try {
-                $uptime = (Get-Date) - $proc.StartTime
+                $uptime = (Get-Date) - $only.StartTime
                 Write-Note ("已运行 {0} 小时 {1} 分钟" -f [int]$uptime.TotalHours, $uptime.Minutes)
             }
             catch { }
         }
-        Write-Note "地址 http://127.0.0.1:$Port（token 每次启动变化）"
+        Write-Note "地址 http://127.0.0.1:$($only.Port)（token 每次启动变化）"
     }
     else {
-        Write-Warn2 "端口被 $($owner.Name) (PID $($owner.ProcessId)) 占用，但不是 DSH"
-        $exitCode = 1
+        Write-Ok "运行中 $($instances.Count) 个实例"
+        foreach ($inst in $instances) {
+            $ports = ($inst.Ports | Sort-Object) -join ', '
+            Write-Note ("PID {0,-8} 端口 {1,-12} 内存 {2} MB" -f $inst.ProcessId, $ports, $inst.MemoryMb)
+        }
+        Write-Note '停某一个用 [P]（菜单里会列出来选）'
     }
 
     # ----- 数据目录 -------------------------------------------------------
