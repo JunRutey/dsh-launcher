@@ -18,6 +18,10 @@ $script:__npmCachePath = ''
 $script:__lastBytes = $null
 $script:__lastSampleSec = -1
 
+# Select-DshVersion 的返回状态：用来区分「没有更新的版本」和「用户主动取消」，
+# 这两种情况都返回 $null，但提示语完全不同。
+$script:LastSelectHadNewer = $true
+
 # ---------------------------------------------------------------------------
 # 路径与默认值
 # ---------------------------------------------------------------------------
@@ -58,7 +62,7 @@ $script:DshLauncher = [pscustomobject]@{
     RecommendedHome = $script:RecommendedHome
 
     # 启动器自身的信息（与 DSH 版本无关）。
-    Version = '1.2.2'
+    Version = '1.2.3'
     # 发布仓库。自更新按这里拼 GitHub API 地址。
     RepoOwner = 'JunRutey'
     RepoName = 'dsh-launcher'
@@ -168,6 +172,23 @@ function Test-InteractiveConsole {
         计划任务、`|` 管道、IDE 输出窗口都可能触发这种情况。
     #>
     return (-not [Console]::IsInputRedirected)
+}
+
+function Test-HasProperty {
+    <#
+        对象上是否有某个属性。
+
+        为什么需要：公共库开了 Set-StrictMode -Version Latest，读一个
+        不存在的属性会直接抛异常而不是返回 $null。state.json 这类由用户
+        或旧版本写出来的 JSON 经常缺字段，必须先判断再取值。
+    #>
+    param(
+        [Parameter(Mandatory)]$Object,
+        [Parameter(Mandatory)][string]$Name
+    )
+
+    if ($null -eq $Object) { return $false }
+    return (@($Object.PSObject.Properties.Name) -contains $Name)
 }
 
 function Read-MenuKey {
@@ -1196,11 +1217,19 @@ function Save-DshStateExtra {
 function Get-DshRunVersion {
     <#
         启动时实际要用的版本：优先 state.json 的记录，并与磁盘上的实际安装校验。
+
+        注意：state.json 里可能没有 version 字段——比如用户只跑过一次
+        （那时只写了 shortcutCreated），或者手工删过。公共库开了
+        Set-StrictMode -Version Latest，直接读不存在的属性会抛异常，
+        所以必须先判断属性存在再取。
     #>
     $state = Get-DshState
     $installed = Get-InstalledDshVersion
 
-    if ($state -and $state.version -and ($state.version -eq $installed)) { return $installed }
+    if ($state -and (Test-HasProperty $state 'version')) {
+        $stateVersion = [string]$state.version
+        if ($stateVersion -and ($stateVersion -eq $installed)) { return $installed }
+    }
     if ($installed) { return $installed }
     return $null
 }
@@ -1249,15 +1278,77 @@ function Install-DshVersion {
         try { $watchArgs['WatchExtra'] = @(Get-NpmCachePath) } catch { }
     }
 
-    $result = Invoke-NpmText -NpmArguments @(
-        'install', '--prefix', $runtime, $spec,
-        '--no-save', '--no-audit', '--no-fund', '--loglevel=error'
-    ) -Stream:(!$Quiet) -AllowCancel:$AllowCancel @watchArgs
+    # ----- 先给现有安装留一条后路 -----------------------------------------
+    #
+    # npm install 是原地覆盖 node_modules：下载到一半断网、磁盘满、用户按 C
+    # 取消，都会留下一个装了一半的目录。那时旧版本已经被破坏，用户既没有
+    # 新版本也没有旧版本，连 dsh 都起不来。
+    #
+    # 这里把现有 node_modules 改名成 node_modules.old（同盘改名，瞬间完成，
+    # 不占额外空间），装完确认新版本可用了再删掉。任何一步失败就改回来。
+    $nodeModules = Join-Path $runtime 'node_modules'
+    $backupDir = Join-Path $runtime 'node_modules.old'
+    $hadPrevious = Test-Path $nodeModules
+    $backedUp = $false
 
-    $installed = Get-InstalledDshVersion
-    if (-not $installed) { throw "安装后仍读不到 DSH 版本，安装可能已失败。" }
-    if ((Compare-Semver $installed $Version) -ne 0) {
-        throw "安装版本不一致：期望 $Version，实际 $installed。"
+    if ($hadPrevious) {
+        try {
+            if (Test-Path $backupDir) { Remove-Item $backupDir -Recurse -Force -ErrorAction Stop }
+            Move-Item -LiteralPath $nodeModules -Destination $backupDir -Force -ErrorAction Stop
+            $backedUp = $true
+            if (-not $Quiet) { Write-Note '已保留当前安装用于回滚' }
+        }
+        catch {
+            # 改名失败（多半是文件被占用，比如还有实例在跑）就放弃保护，
+            # 但要说清楚后果，让用户决定是否继续。
+            if (-not $Quiet) {
+                Write-Warn2 "无法备份现有安装（可能被占用）：$($_.Exception.Message)"
+                Write-Note '继续更新将直接覆盖，失败后无法自动回滚'
+            }
+        }
+    }
+
+    try {
+        $result = Invoke-NpmText -NpmArguments @(
+            'install', '--prefix', $runtime, $spec,
+            '--no-save', '--no-audit', '--no-fund', '--loglevel=error'
+        ) -Stream:(!$Quiet) -AllowCancel:$AllowCancel @watchArgs
+
+        $installed = Get-InstalledDshVersion
+        if (-not $installed) { throw '安装后仍读不到 DSH 版本，安装可能已失败。' }
+        if ((Compare-Semver $installed $Version) -ne 0) {
+            throw "安装版本不一致：期望 $Version，实际 $installed。"
+        }
+    }
+    catch {
+        $failure = $_
+
+        # 安装失败：把旧安装还原回去，别让用户两手空空。
+        if ($backedUp) {
+            if (-not $Quiet) {
+                Write-Warn2 '安装未成功，正在还原之前的版本…'
+            }
+            try {
+                if (Test-Path $nodeModules) { Remove-Item $nodeModules -Recurse -Force -ErrorAction SilentlyContinue }
+                Move-Item -LiteralPath $backupDir -Destination $nodeModules -Force -ErrorAction Stop
+                if (-not $Quiet) {
+                    $restored = Get-InstalledDshVersion
+                    Write-Ok "已还原到 $restored"
+                }
+            }
+            catch {
+                if (-not $Quiet) {
+                    Write-Fail "还原失败，旧安装仍在 $backupDir，可手动改名回 node_modules"
+                }
+            }
+        }
+
+        throw $failure.Exception.Message
+    }
+
+    # 装好了：删掉备份，释放那几百 MB。
+    if ($backedUp) {
+        try { Remove-Item $backupDir -Recurse -Force -ErrorAction SilentlyContinue } catch { }
     }
 
     return $installed
@@ -1302,8 +1393,11 @@ function Select-DshVersion {
         列出所有比当前版本新的已发布版本，让用户用单键选。
 
         标号规则沿用菜单手感：前 9 个用 1-9，之后用 A-Z（最多 35 个）。
-        第一个选项就是最新版，直接按 1 即可；Q 取消。
+        第一个选项就是最新版，直接按 1 即可；0 取消。
         返回选中的版本号；取消或无新版本返回 $null。
+
+        返回 $null 的两种情况含义不同，调用方要靠 $script:LastSelectHadNewer
+        区分：没有更新的版本，还是用户主动取消。
     #>
     param(
         [Parameter(Mandatory)][string]$CurrentVersion,
@@ -1315,7 +1409,11 @@ function Select-DshVersion {
 
     # 只留比当前新的。
     $newer = @($all | Where-Object { (Compare-Semver $_ $CurrentVersion) -gt 0 })
-    if ($newer.Count -eq 0) { return $null }
+    if ($newer.Count -eq 0) {
+        $script:LastSelectHadNewer = $false
+        return $null
+    }
+    $script:LastSelectHadNewer = $true
 
     if (-not $NodeVersion) {
         try { $NodeVersion = Get-LocalNodeVersion } catch { $NodeVersion = '' }
@@ -1352,8 +1450,14 @@ function Select-DshVersion {
         Write-Host "    …… 另有 $($newer.Count - $shown.Count) 个更旧的版本未列出" -ForegroundColor DarkGray
     }
 
+    # 取消键不能和标号撞车：标号是 1-9 + A-Z，所以 Q 已经是第 26 个版本了。
+    # 用 0 作为取消，并且单独列一行，避免被误认为「第 10 个」。
+    $cancelKey = '0'
     Write-Host ''
-    Write-Host '    按对应字母/数字键选择，[Q] 取消' -ForegroundColor DarkGray
+    Write-Host "    [$cancelKey]    取消（不做任何改动）" -ForegroundColor DarkGray
+
+    Write-Host ''
+    Write-Host "    按对应字母/数字键选择，[$cancelKey] 取消" -ForegroundColor DarkGray
     Write-Host ''
 
     while ($true) {
@@ -1361,7 +1465,7 @@ function Select-DshVersion {
         Write-Host ''
 
         if ([string]::IsNullOrEmpty($choice)) { return $null }   # 非交互环境，交给调用方
-        if ($choice -eq 'Q') { return $null }
+        if ($choice -eq $cancelKey) { return $null }
 
         $idx = [array]::IndexOf($labels, $choice)
         if ($idx -lt 0 -or $idx -ge $shown.Count) {

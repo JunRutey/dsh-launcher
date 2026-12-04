@@ -101,7 +101,13 @@ try {
         $picked = Select-DshVersion -CurrentVersion $current -NodeVersion $nodeVersion
         if (-not $picked) {
             Write-Host ''
-            Write-Host '  没有选择版本，已退出（未做任何改动）' -ForegroundColor Yellow
+            # 两种情况都返回 $null，但含义不同：没有更新的版本 vs 用户取消。
+            if (-not $script:LastSelectHadNewer) {
+                Write-Host "  已是最新发行版（当前 $current）" -ForegroundColor Green
+            }
+            else {
+                Write-Host '  已取消，未做任何改动' -ForegroundColor Yellow
+            }
             Write-Host ''
             exit 0
         }
@@ -140,11 +146,13 @@ try {
     $comparison = if ($current) { Compare-Semver $targetVersion $current } else { 1 }
 
     if ($comparison -lt 0) {
-        Write-Warn2 "已安装的 $current 比 $targetVersion 更新（可能是本地预发布构建）"
+        Write-Warn2 "目标 $targetVersion 比已安装的 $current 更旧"
         if (-not $Force) {
-            Write-Note '如无必要不降级。要强制覆盖请加 -Force'
-            throw '已是最新，无需更新。'
+            Write-Note '默认不降级。确实要装旧版本请加 -Force'
+            Write-Host ''
+            exit 0
         }
+        Write-Note '已指定 -Force，继续降级'
     }
 
     if ($comparison -eq 0 -and -not $Force) {
@@ -165,12 +173,28 @@ try {
     }
 
     # ----- 停服务 ---------------------------------------------------------
-    # 多开时可能有多个实例，更新前要全部停掉：它们都从同一个 runtime 加载，
-    # 边跑边替换 node_modules 会让运行中的实例行为异常。
-    $instances = @(Get-DshInstances)
-    if ($instances.Count -gt 0) {
-        Write-Step "停止运行中的 $($instances.Count) 个实例"
-        foreach ($inst in $instances) {
+    # 只停**本目录**的实例。
+    #
+    # 多开时可能同时跑着好几个，它们各自有独立的 runtime。更新只动当前目录的
+    # runtime，把别人的实例一起停掉属于误伤——用户只是更新 A 目录，
+    # B 目录正在用的服务不该被打断。
+    #
+    # 归属判断：实例登记表里记了它从哪个目录启动（Home）。
+    $allInstances = @(Get-DshInstances)
+    $mine = @($allInstances | Where-Object {
+        -not $_.Home -or (Test-SamePath $_.Home $script:DshLauncher.Home)
+    })
+    $others = @($allInstances | Where-Object {
+        $_.Home -and -not (Test-SamePath $_.Home $script:DshLauncher.Home)
+    })
+
+    if ($others.Count -gt 0) {
+        Write-Note "另有 $($others.Count) 个实例属于其他目录，本次不动它们"
+    }
+
+    if ($mine.Count -gt 0) {
+        Write-Step "停止本目录运行的 $($mine.Count) 个实例"
+        foreach ($inst in $mine) {
             try {
                 $null = Stop-DshProcess -ProcessId $inst.ProcessId
                 Write-Ok "已停止 PID $($inst.ProcessId)"
@@ -193,7 +217,6 @@ try {
     Write-Step "安装 DSH $action"
 
     $installed = Install-DshVersion -Version $targetVersion -AllowCancel
-    Save-DshState -Version $installed -Channel $latest.Channel
 
     # ----- 校验（进度条的最后 10%）---------------------------------------
     Write-Step '校验安装'
@@ -210,6 +233,11 @@ try {
     if ((Compare-Semver $reported $installed) -ne 0) {
         throw "版本自检不一致：state 记录 $installed，dsh --version 报告 $reported"
     }
+
+    # state.json 放在校验**之后**写。
+    # 之前是先写后校验：万一 dsh --version 对不上，state 里已经记成新版本，
+    # 但实际装的东西是坏的，下次启动会按错误的记录去跑。
+    Save-DshState -Version $installed -Channel $latest.Channel
 
     Write-ProgressBar -Percent 100 -Detail "校验通过：dsh --version = $reported"
     Write-Host ''
@@ -235,7 +263,15 @@ catch {
     # 用户主动取消不算失败。
     if ($_.Exception.Message -like '*已取消*') {
         Write-Warn2 $_.Exception.Message
-        Write-Note '下载已中断，未安装任何东西。'
+        # 现在 Install-DshVersion 带回滚：取消时旧版本已经还原回去了，
+        # 所以不能说「未安装任何东西」——要说清楚现在用的是哪个版本。
+        $stillThere = Get-InstalledDshVersion
+        if ($stillThere) {
+            Write-Note "已恢复到 $stillThere，可以继续使用"
+        }
+        else {
+            Write-Note '下载已中断，当前没有可用的 DSH 安装'
+        }
         $exitCode = 1
     }
     else {

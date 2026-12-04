@@ -27,12 +27,15 @@ try {
 
     if ($installed) {
         Write-Ok "已安装版本 $installed"
-        if ($state -and $state.version) {
-            if ($state.version -eq $installed) {
-                Write-Note "state.json 记录一致（$($state.version)）"
+        # state.json 可能缺 version 字段（只写过 shortcutCreated 的早期状态），
+        # StrictMode 下直接读会抛异常，必须先判断属性存在。
+        if ($state -and (Test-HasProperty $state 'version')) {
+            $stateVersion = [string]$state.version
+            if ($stateVersion -eq $installed) {
+                Write-Note "state.json 记录一致（$stateVersion）"
             }
             else {
-                Write-Warn2 "state.json 记录 $($state.version) 与磁盘 $installed 不一致（以磁盘为准）"
+                Write-Warn2 "state.json 记录 $stateVersion 与磁盘 $installed 不一致（以磁盘为准）"
             }
         }
         else {
