@@ -19,6 +19,14 @@
 .PARAMETER NoBrowser
     只启动服务并打印 URL，不打开浏览器。
 
+.PARAMETER Lan
+    允许局域网内其他设备访问。自动挑一个本机局域网地址绑定，
+    并在启动结果里打印带 token 的局域网地址。
+
+.PARAMETER LanHost
+    显式指定要绑定的本机局域网地址（如 192.168.1.10）。
+    指定后隐含开启 -Lan。
+
 .PARAMETER Install
     强制重装当前记录的版本（修复用）。
 
@@ -33,12 +41,17 @@
 
 .EXAMPLE
     .\start-dsh.ps1 -Port 3081 -NoBrowser
+
+.EXAMPLE
+    .\start-dsh.ps1 -LanHost 192.168.1.10 -NoBrowser
 #>
 [CmdletBinding()]
 param(
     [int]$Port = 0,
     [string]$Workspace = '',
     [switch]$NoBrowser,
+    [switch]$Lan,
+    [string]$LanHost = '',
     [switch]$Install,
     [switch]$Yes,
     [int]$WaitSeconds = 90
@@ -63,9 +76,9 @@ try {
     if (-not $version) {
         Write-Warn2 '尚未安装 DSH'
 
-        # 首次安装要下载约 600 MB，先问一句。
+        # 首次安装要下载约 180 MB 的压缩包、展开后占约 640 MB，先问一句。
         if (-not $Yes) {
-            $answer = Read-ConfirmKey -Prompt '  是否现在下载并安装 DSH（约 700 MB）？' -Default 'Y'
+            $answer = Read-ConfirmKey -Prompt '  是否现在下载并安装 DSH（下载约 180 MB，占用约 640 MB）？' -Default 'Y'
             if ($answer -ne 'Y') {
                 Write-Note '已取消。需要时重新运行本脚本即可。'
                 exit 0
@@ -165,13 +178,21 @@ try {
     if ($dshHome) { Write-Note "数据目录: $dshHome（本实例独立）" }
     else { Write-Note "数据目录: 共用（默认）" }
 
+    # ----- 局域网访问 -----------------------------------------------------
+    # 默认不开（保持只监听回环）。开了之后本机仍能用回环访问，
+    # 局域网内其他设备用打印出来的那个地址访问。
+    $lanAddress = Select-LanAddress -Lan:$Lan -LanHost $LanHost -Yes:$Yes
+    if ($lanAddress) {
+        Write-Note "局域网访问已开启，绑定 $lanAddress"
+    }
+
     # ----- 启动 -----------------------------------------------------------
     Write-Step "启动 dsh web"
-    $launch = Start-DshWebServer -BinPath $binPath -Port $Port -Workspace $Workspace -DshHome $dshHome -WaitSeconds $WaitSeconds
-    Write-Ok "服务已就绪 (PID $($launch.Process.Id))"
+    $launch = Start-DshWebServer -BinPath $binPath -Port $Port -Workspace $Workspace -DshHome $dshHome -HostAddress $lanAddress -WaitSeconds $WaitSeconds
+    Write-Ok "服务已就绪 (PID $($launch.ServiceId))"
 
     # 登记到实例表，之后停服务/状态查询靠它识别归属（不依赖 CIM）。
-    Register-DshInstance -ProcessId $launch.Process.Id -Port $Port -LauncherHome $script:DshLauncher.Home -DshHome $dshHome
+    Register-DshInstance -ProcessId $launch.ServiceId -Port $Port -LauncherHome $script:DshLauncher.Home -DshHome $dshHome -LanAddress $lanAddress
 
     # ----- 打开浏览器 -----------------------------------------------------
     Write-Host ''
@@ -179,6 +200,22 @@ try {
     Write-Host "  版本: $version"
     Write-Host "  端口: $Port"
     Write-Host "  地址: $($launch.Url)"
+
+    if ($lanAddress) {
+        # 局域网地址要让用户能直接复制到手机/另一台机器上，
+        # token 必须带上，否则对方只能拿到 401。
+        $lanUrl = $null
+        if ($launch.Url -match '^(https?://[^/]+)(/.*)?$') {
+            $path = if ($Matches[2]) { $Matches[2] } else { '/' }
+            $lanUrl = "http://$lanAddress`:$Port$path"
+        }
+        Write-Host ''
+        Write-Host '  局域网访问' -ForegroundColor Cyan
+        Write-Host "  地址: $lanUrl"
+        Write-Note '同一局域网内的手机/电脑用这个地址打开即可'
+        Write-Note '注意：地址里带一次性 token，不要发到公共群聊'
+    }
+
     $otherCount = @(Get-DshInstances).Count
     if ($otherCount -gt 1) { Write-Host "  实例: 共 $otherCount 个在跑（多开）" }
     Write-Host ''
@@ -197,7 +234,7 @@ try {
     }
 
     Write-Host ''
-    Write-Note "停止服务: .\stop-dsh.ps1   或   Get-Process -Id $($launch.Process.Id) | Stop-Process -Force"
+    Write-Note "停止服务: .\stop-dsh.ps1   或   Get-Process -Id $($launch.ServiceId) | Stop-Process -Force"
     Write-Note "查看日志: $($launch.StdoutLog)"
 }
 catch {

@@ -88,12 +88,22 @@ try {
             catch { }
         }
         Write-Note "地址 http://127.0.0.1:$($only.Port)（token 每次启动变化）"
+
+        # 局域网模式启动的实例，登记表里记了绑定的网卡地址。
+        $lan = ''
+        if ($only.PSObject.Properties.Name -contains 'LanAddress') { $lan = [string]$only.LanAddress }
+        if ($lan) {
+            Write-Note "局域网 http://$lan`:$($only.Port)（同一网络的设备可访问）"
+        }
     }
     else {
         Write-Ok "运行中 $($instances.Count) 个实例"
         foreach ($inst in $instances) {
             $ports = ($inst.Ports | Sort-Object) -join ', '
             Write-Note ("PID {0,-8} 端口 {1,-12} 内存 {2} MB" -f $inst.ProcessId, $ports, $inst.MemoryMb)
+            $lan = ''
+            if ($inst.PSObject.Properties.Name -contains 'LanAddress') { $lan = [string]$inst.LanAddress }
+            if ($lan) { Write-Note ("         局域网 http://{0}:{1}" -f $lan, $inst.Port) }
         }
         Write-Note '停某一个用 [P]（菜单里会列出来选）'
     }

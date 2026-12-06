@@ -155,28 +155,153 @@ $null = [DshProcessJob.Job]::Assign($job, $p.Id)   # 必须立刻，别等
 
 不 Close 也没关系——PowerShell 进程一结束，句柄自动关闭，整棵树跟着结束。这正是「关窗口」能生效的原因。
 
-### 11. 进度条不能只看 runtime
+### 11. 进度采样不能只看 runtime，也不能折算百分比
 
-npm 分两段写盘：先下载 tarball 到 `_cacache`，全部下完才开始解压到 `--prefix`。只量 runtime 目录，整个下载阶段会一直是 0%。
+npm 分两段写盘：先下载 tarball 到 `_cacache`，全部下完才开始解压到 `--prefix`。只量 runtime 目录，整个下载阶段会一直是 0。
 
-必须两处一起算，而且**要扣掉基线**——cache 里本来就有上一次的包（实测 257 MB），不扣的话一开局就显示 37%：
+必须两处一起算，而且**要扣掉基线**——cache 里本来就有上一次的包（`_cacache` 实测 1.3 GB，其中属于当前闭包的 182 MB），不扣的话一开局就凭空多出几百 MB：
 
 ```powershell
 $baseline = Get-DirectorySizeBytes $runtime
 $baseline += Get-DirectorySizeBytes (Get-NpmCachePath)
 ```
 
+`Get-NpmCachePath` 返回的是 **`<cache>\_cacache`**，不是整个 cache 根。根目录下的 `_npx`（npx 的独立安装区，实测 1.2 GB）、`_prebuilds`、`_logs` 都和 `npm install` 无关，算进去会让用户在另一个窗口跑 npx 时数字无故上涨。
+
+**但不要再用「体积 ÷ 常数」算百分比。** 同一版本（`0.2.3-alpha.4`）实测：压缩态 tarball 合计 **182 MB**，解压后 runtime **635 MB**，膨胀比 3.5 倍。分母取 700 MB 时下载阶段只能爬到 26%，解压阶段直接撞上 92% 封顶，末尾还会打印 `817 MB / 700 MB`。所以现在只报 `已落盘 X MB`（`Write-VolumeLine`），采样取**单调高水位**——npm 清理临时文件、cache 被回收时数字不往回跳。
+
+真实数字有两个正确来源，将来要加"预计总量"就按这个查：
+
+```powershell
+# 解压态：npm 直接公布每个包的展开体积
+npm view <pkg>@<ver> dist.unpackedSize
+# 压缩态：registry 上没有元数据，只能取 tarball 本身的大小
+# （本仓库是拿 node_modules/.package-lock.json 里的 integrity 去 _cacache 找 blob 求和）
+npm view <pkg>@<ver> dist.tarball
+```
+
+**注意 `dist.unpackedSize` 是展开后的体积，不要拿它当下载量。** 上面那个 635 MB 就是各包 `unpackedSize` 相加的结果，而实际下载只有 182 MB。
+
+### 11b. `\r` 刷新的那一行必须按「显示列数」算宽度
+
+这是 v1.2.4 修掉的一个不容易看出来的坑，改进度行时别再退回去。
+
+原来按 `String.Length` 补空格到 78 列。但控制台里中文和全角标点各占 **2 列**：
+
+```
+"  已落盘 182 MB   已用时 03:12   按 C 取消"   .Length = 33，实际占 42 列
+补白到 78 个字符后                              .Length = 78，实际占 87 列
+```
+
+80 列的窗口里 87 列会折成两行，而 `\r` 只回到**第二行**的行首。于是第一行永久留在屏幕上——按任意键回菜单也擦不掉，看起来像"删除备份"的提示一直挂着。
+
+正确做法（现成的三个函数都在 `dsh-common.ps1`）：
+
+| 函数 | 作用 |
+|---|---|
+| `Measure-DisplayWidth` | 按 East Asian Width 估算真实列数，中文算 2 |
+| `Get-ConsoleDisplayWidth` | 取 `[Console]::WindowWidth`，无控制台时回落 80（直接读会抛"句柄无效"） |
+| `Clear-VolumeLine` | 回到行首、铺满空格、再回到行首，把那一行真正擦掉 |
+
+写超宽宁可裁剪：现实现按「完整 → 砍掉按 C 取消 → 砍掉用时 → 硬截断」的顺序降级，任何时候都不许折行。收尾必须调 `Clear-VolumeLine`，且异常路径也要在 `finally` 里调——否则超时、取消时报错信息会和残行叠在一起。
+
+验证这类输出不要用 `Start-Transcript`：它会把行尾空格裁掉，擦除用的全空格段会被读成空串，看起来像没写。改用信息流抓原始字符串：
+
+```powershell
+$records = @(& { Write-VolumeLine -Bytes (635*1MB) -Elapsed '05:12' -Hint '按 C 取消' -Width 80 } 6>&1)
+$records | Where-Object { $_ -is [System.Management.Automation.InformationRecord] } |
+    ForEach-Object { [string]$_.MessageData }
+```
+
 ### 12. 目录体积要用原生遍历
 
-进度条每 2 秒采一次样，4.2 万文件的 runtime 目录实测：
+进度计数器每 2 秒采一次样，4.3 万文件的 runtime 目录实测：
 
 | 方式 | 耗时 |
 |---|---|
-| `Get-ChildItem -Recurse` | 6.6 秒 |
-| `[IO.Directory]::EnumerateFiles` | 15 秒 |
+| `[IO.Directory]::EnumerateFiles` | 25.8 秒 |
+| `Get-ChildItem -Recurse` | 6.8 秒 |
 | `FindFirstFileEx`（本仓库用的） | 0.7 秒 |
 
 用前两个会自己把自己卡住，还和 npm 抢磁盘 IO，反而拖慢安装。`Add-Type` 冷启动在 5.1 下要 3 秒，所以 `Install-DshVersion` 会在进循环前先热身一次。
+
+实测口径补充（`0.2.3-alpha.4` 全量 runtime，43,313 个文件 / 4,984 个目录）：
+
+| 场景 | 实测 |
+|---|---|
+| `Add-Type` 冷启动（每进程一次） | 0.6 秒 |
+| `FindFirstFileEx` 单次 | 0.55～1.3 秒 |
+| `_cacache`（8,075 文件 / 8,353 目录） | 0.7～1.1 秒 |
+| **一次采样 = 两处相加** | **1.3～1.4 秒** |
+
+这 1.4 秒是**主线程阻塞**的：扫描期间进度行不刷新、按 `C` 也检测不到。所以采样是每 2 秒一次而不是每秒一次——实测占空比已到 50%，再加密会明显和 npm 抢 IO。绝对值也校验过：`FindFirstFileEx` 与逐文件 `FileInfo.Length` 累加完全一致（665,675,325 字节，两份实现一个字节不差）。
+
+### 12b. 启动时的更新检查不要用 `npm view`
+
+启动路径上每条命令的耗时都会被用户直接感知。实测（本机）：
+
+| 方式 | 耗时 |
+|---|---|
+| `npm view <pkg> versions --json` | 9.2 秒 |
+| `npm view <pkg> dist-tags --json` | 3.5 秒 |
+| registry corgi 全文档（378 KB）+ 解析 | 0.9～1.1 秒 |
+| **`/-/package/<pkg>/dist-tags`（本仓库用的）** | **0.25～1.5 秒** |
+
+启动检查只要「有没有比现在新的」，所以取 dist-tags 里 semver 最大的那个，**不做 engines 筛选**——真装的时候 `Install-DshVersion` 会再校验一次。而且 corgi 全文档里根本没有 `engines` 字段（只有 `name/version/dependencies/devDependencies/bin/dist`），想筛也筛不了。
+
+别费劲做并发：`HttpClient` 在 5.1 下确实可用，但实测两条请求并发（1.3 秒）和串行（1.2 秒）没差别——瓶颈是 DNS + TLS，不是排队。保持串行，代码简单。
+
+### 12c. `Start-Process -RedirectStandardOutput` 会把日志锁死
+
+这是 v1.3.1 修掉的一个隐蔽 bug，改 `Start-DshWebServer` 时别再退回去。
+
+`Start-Process -RedirectStandardOutput <file>` 用**独占**方式打开日志文件；而同一个脚本要用 `Read-TextShared`（`FileShare.ReadWrite`）去读它、解析 `dsh web: http://…?token=…`。两边一碰，读永远失败。
+
+现象很坑：服务其实起来了、URL 也确实写进了日志，但脚本一直解析不到，白等满 `WaitSeconds` 秒后报「进程仍在运行但未输出 URL」。
+
+正确做法：由 `cmd.exe` 做 `>` 重定向，和 `Invoke-NpmText` 走同一条路。
+
+```powershell
+$cmdLine = '/c node ' + $quotedArgs + ' > "' + $stdoutLog + '" 2> "' + $stderrLog + '"'
+$p = Start-Process -FilePath 'cmd.exe' -ArgumentList $cmdLine -WorkingDirectory $ws -WindowStyle Hidden -PassThru
+```
+
+**副作用必须处理**：这样拿到的 `$p.Id` 是 cmd 的 PID，而登记实例、停止服务、内存统计要的是 node 的。所以 `Start-DshWebServer` 返回额外的 `ServiceId`，从 netstat 反查真正在监听该端口的进程：
+
+```powershell
+$map = Get-ListeningMap
+$servicePid = [int]$map[$Port]     # 这个才是 node
+```
+
+实测（本机）：改成共享读之后，起服务后 **425 ms** 就能读到第一行日志；失败的独占写法会一直读不到。
+
+### 12d. 局域网绑定会顶掉回环
+
+`dsh web --host` 只接受**单个本机网卡的具体地址**，`0.0.0.0` 这类通配会被明确拒绝（见 `--help` 原文：`wildcard addresses are rejected`）。所以局域网支持只能二选一：
+
+```powershell
+--host 192.168.1.10   # 局域网可达，但 127.0.0.1 直接 refused（实测）
+# 什么都不传          # 只监听回环
+```
+
+这是 Windows 绑定语义，不是脚本能绕过的。因此局域网模式被设计成**每次启动显式选择**（菜单 `L` / `-Lan` / `-LanHost`），而不是持久化偏好。
+
+另外必须同时设置 `DSHW_TRUSTED_HOSTS`，否则页面能打开（HTTP 200）但所有 `/api/*`、`/dsh-whale/*` 一律被拒——
+
+```
+[whale-balance] 宿主信任栅栏不可用（connection.requestRejection 缺失）：
+已启用插件自带的回环/同源校验… 请用环境变量 DSHW_TRUSTED_HOSTS 声明允许的 Host
+```
+
+插件的比对逻辑是（`dsh-whale-widget/lib/index.js`：787）：带了 `:` 的条目比 authority（`host:port`），不带的比 hostname。所以两种形式都要声明。它是子进程继承的环境变量，不需要改 dsh 配置。
+
+验证局域网访问时别漏了 cookie：`/?token=…` 会 `Set-Cookie` 一个 `dsh-auth-<hash>`，**后续请求必须带上它**。只带 `?token=` 调 API 会得到 401，看起来像没修好，其实是测试方法不对。用 `-WebSession` 保留 cookie 才是完整流程：
+
+```powershell
+$session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+$null = Invoke-WebRequest -Uri "$base/?token=$token" -UseBasicParsing -WebSession $session
+Invoke-WebRequest -Uri "$base/manifest.webmanifest" -UseBasicParsing -WebSession $session   # 应为 200
+```
 
 ### 13. `([char]'A'..[char]'Z')` 得到的是数字
 

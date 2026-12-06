@@ -18,6 +18,10 @@ $script:__npmCachePath = ''
 $script:__lastBytes = $null
 $script:__lastSampleSec = -1
 
+# 启动时那次更新检查的结果。菜单每次按键都会重画，绝不能每次都去联网，
+# 所以查一次存这里，Show-Menu 只读缓存。
+$script:__updateCheck = $null
+
 # Select-DshVersion 的返回状态：用来区分「没有更新的版本」和「用户主动取消」，
 # 这两种情况都返回 $null，但提示语完全不同。
 $script:LastSelectHadNewer = $true
@@ -53,16 +57,20 @@ $script:DshLauncher = [pscustomobject]@{
     DefaultPort = 3080
     # 单次 npm 调用的上限。npm install 在冷缓存下实测可达 9 分钟以上。
     NpmTimeoutSeconds = 1800
-    # 进度条分母。npm 不提供下载体积，实测装完 runtime 约 620 MB，
-    # 这里固定按 700 MB 折算百分比，装完自然停在 85~90%。
-    InstallBudgetMB = 700
+    # 注意：这里**故意没有**下载体积预算。
+    #
+    # npm 不提供下载总量，而它写盘是两段式：先把 tarball 落进 _cacache（压缩态），
+    # 再解压到 prefix（膨胀后）。实测同一版本压缩态 182 MB、解压后 635 MB，
+    # 膨胀比 3.5 倍，两段相加再除一个常数分母得不到任何有意义的东西：
+    # 分母取 700 MB 时，下载阶段只能爬到 26%，解压阶段直接冲到 92% 顶格。
+    # 所以进度只报「已落盘多少字节」，不报百分比，也就不需要这个常数。
     # dsh web 的启动目录，决定新会话默认落在哪个工作区。
     DefaultWorkspace = $script:ResolvedWorkspace
     # 推荐安装位置（仅用于提示与文档，不参与实际路径计算）。
     RecommendedHome = $script:RecommendedHome
 
     # 启动器自身的信息（与 DSH 版本无关）。
-    Version = '1.2.3'
+    Version = '1.3.1'
     # 发布仓库。自更新按这里拼 GitHub API 地址。
     RepoOwner = 'JunRutey'
     RepoName = 'dsh-launcher'
@@ -402,14 +410,21 @@ function Get-DirectorySizeBytes {
 
 function Get-NpmCachePath {
     <#
-        npm 的缓存目录。npm 先把 tarball 下到 _cacache，再解压到 prefix，
-        所以下载阶段几乎只有 cache 在长，只看 runtime 会一直是 0%。
+        返回 npm 用来存放下载产物（tarball）的目录：<cache>\_cacache。
+
+        npm 先把 tarball 下到 _cacache，再解压到 prefix，所以下载阶段几乎
+        只有 _cacache 在长，只看 runtime 会是 0。
+
+        为什么不再返回整个 cache 根：根目录下还有 _npx（npx 自己的安装区，
+        实测 1.2 GB）和 _prebuilds、_logs。这些和 npm install 无关，用户在
+        另一个窗口跑 npx 时会让计数器的数字无故上涨。基线虽然扣过一次，
+        但安装过程中新长出来的仍然会被算进"本次已落盘"。
 
         优先问 npm 自己要（用户可能改过 .npmrc），失败则用默认位置。
     #>
     if ($script:__npmCachePath) { return $script:__npmCachePath }
 
-    $fallback = Join-Path $env:LOCALAPPDATA 'npm-cache'
+    $fallback = Join-Path (Join-Path $env:LOCALAPPDATA 'npm-cache') '_cacache'
     $resolved = $fallback
 
     try {
@@ -440,42 +455,157 @@ function Get-NpmCachePath {
     }
     catch { }
 
-    if (-not (Test-Path $resolved)) { $resolved = $fallback }
+    # npm 给的是 cache 根，再补上 _cacache；万一它已经带了就原样用。
+    if ($resolved -and (Split-Path $resolved -Leaf) -ne '_cacache') {
+        $resolved = Join-Path $resolved '_cacache'
+    }
+
+    if (-not $resolved -or -not (Test-Path $resolved)) { $resolved = $fallback }
     $script:__npmCachePath = $resolved
     return $resolved
 }
 
-function Write-ProgressBar {
+function Format-ByteSize {
     <#
-        单行原地刷新的进度条。
+        把字节数变成人能读的一小串：820 KB / 182 MB / 1.4 GB。
+
+        小于 1 MB 时按 KB 报且不带小数——npm install 开头几秒只写了几百 KB，
+        这段时间要能让用户看见"在动"，所以下限给到 KB 而不是直接归零。
+    #>
+    param([Parameter(Mandatory)][long]$Bytes)
+
+    if ($Bytes -lt 0) { $Bytes = 0 }
+
+    if ($Bytes -lt 1MB) { return ('{0} KB' -f [math]::Round($Bytes / 1KB)) }
+    if ($Bytes -lt 1GB) { return ('{0:0} MB' -f ($Bytes / 1MB)) }
+    return ('{0:0.0} GB' -f ($Bytes / 1GB))
+}
+
+function Get-ConsoleDisplayWidth {
+    <#
+        当前控制台一行能放多少列。拿不到就按 80 算。
+
+        注意 [Console]::WindowWidth 在没有真实控制台（输出被重定向、后台任务）
+        时会抛"句柄无效"，所以必须兜住，不能直接读。
+    #>
+    param([int]$Default = 80)
+
+    try {
+        $w = [Console]::WindowWidth
+        if ($w -gt 0) { return [int]$w }
+    }
+    catch { }
+    return $Default
+}
+
+function Measure-DisplayWidth {
+    <#
+        字符串在终端里占多少列。
+
+        为什么不能直接用 .Length：中文、全角标点在控制台里各占 2 列。
+        "已落盘 182 MB   已用时 03:12   按 C 取消" 数出来 38 个字符，
+        实际要占 47 列，差出来的正是这 9 个汉字。
+    #>
+    param([string]$Text = '')
+
+    $width = 0
+    foreach ($ch in $Text.ToCharArray()) {
+        $code = [int]$ch
+        $wide = ($code -ge 0x1100 -and $code -le 0x115F) -or   # 朝鲜文字母
+                ($code -ge 0x2E80 -and $code -le 0xA4CF) -or   # CJK 部首、假名、汉字
+                ($code -ge 0xAC00 -and $code -le 0xD7A3) -or   # 谚文音节
+                ($code -ge 0xF900 -and $code -le 0xFAFF) -or   # 兼容汉字
+                ($code -ge 0xFE30 -and $code -le 0xFE4F) -or   # CJK 兼容形式
+                ($code -ge 0xFF00 -and $code -le 0xFF60) -or   # 全角 ASCII、全角标点
+                ($code -ge 0xFFE0 -and $code -le 0xFFE6)       # 全角符号
+        if ($wide) { $width += 2 } else { $width += 1 }
+    }
+    return $width
+}
+
+function Write-VolumeLine {
+    <#
+        单行原地刷新的"已落盘体积"计数器。
+
+        为什么不是进度条：npm 的写盘是"压缩态下载 → 3.5 倍膨胀解压"两段，
+        总量没有可信的分母（见 $script:DshLauncher 里的说明）。硬凑百分比
+        只会出现"下载阶段爬到 26% → 解压阶段瞬间顶格"这种骗人的跳变。
+        只报真实落盘字节数，用户照样能判断要等多久，而且永远不会显示错。
 
         不用 Write-Progress：它在 5.1 下会占掉额外屏幕行，与 Write-Host
         输出交错时闪烁严重，而且关窗口时可能留下残影。这里用 \r 回到行首
         重写同一行，配合 Write-Host -NoNewline。
 
-        -Percent 传 -1 表示进度未知，只显示已下载量。
+        两条必须守住的规矩，否则这一行会像口香糖一样粘在屏幕上：
+
+          1. 宽度按**显示列数**算，而且不超过控制台宽度。
+             以前按 String.Length 补空格到 78，中文按 2 列算实际是 87 列，
+             在 80 列窗口里直接折成两行；\r 只能回到第二行行首，第一行
+             于是永久留在屏幕上，按任意键回菜单也擦不掉。
+          2. 每次重写都把整行补满（补到与上次等宽甚至更宽），
+             这样上一帧的尾巴会被空格盖掉。
+
+        -Hint 为空时不显示尾部提示（安装到收尾阶段已经按不动 C 了）。
+        传 -Width 可指定可用列数；不传则自动按控制台宽度取。
     #>
     param(
-        [Parameter(Mandatory)][int]$Percent,
-        [string]$Detail = '',
-        [int]$Width = 30
+        [Parameter(Mandatory)][long]$Bytes,
+        [string]$Elapsed = '',
+        [string]$Hint = '',
+        [int]$Width = 0
     )
 
-    $p = [Math]::Max(0, [Math]::Min(100, $Percent))
-    $filled = [int][Math]::Round($Width * $p / 100.0)
-    $empty = $Width - $filled
+    if ($Width -le 0) { $Width = Get-ConsoleDisplayWidth }
 
-    $bar = ('=' * $filled) + (' ' * $empty)
-    if ($filled -gt 0 -and $filled -lt $Width) {
-        # 进度头部用一个箭头，视觉上更像在前进。
-        $bar = ('=' * ($filled - 1)) + '>' + (' ' * $empty)
+    # 留一列余量：正好顶满宽度时，不少控制台仍会自动换行。
+    $limit = [Math]::Max(20, $Width - 1)
+
+    # 从长到短依次尝试，取第一个放得下的。放不下就砍掉尾部提示，
+    # 再放不下就砍掉用时，绝不允许折行。
+    $head = "  已落盘 $(Format-ByteSize -Bytes $Bytes)"
+    $candidates = @(
+        (($head, "已用时 $Elapsed", $Hint) | Where-Object { $_ }) -join '   '
+        (($head, "已用时 $Elapsed") | Where-Object { $_ }) -join '   '
+        $head
+    )
+
+    $line = $candidates[0]
+    foreach ($candidate in $candidates) {
+        if ((Measure-DisplayWidth -Text $candidate) -le $limit) { $line = $candidate; break }
     }
 
-    $line = if ($Percent -lt 0) { "  [ $bar ]  $Detail" } else { "  [ $bar ]  {0,3}%  $Detail" -f $p }
+    # 仍然超宽（窗口特别窄）：硬截断，宁可少几个字也不能折行。
+    if ((Measure-DisplayWidth -Text $line) -gt $limit) {
+        $cut = ''
+        foreach ($ch in $line.ToCharArray()) {
+            if ((Measure-DisplayWidth -Text ($cut + $ch)) -gt $limit) { break }
+            $cut += $ch
+        }
+        $line = $cut
+    }
 
-    # 补空格清掉上一行的尾巴，否则缩短时会有残留字符。
-    $pad = [Math]::Max(0, 78 - $line.Length)
+    # 按显示列数补空格，清掉上一帧的尾巴。
+    $pad = [Math]::Max(0, $limit - (Measure-DisplayWidth -Text $line))
     Write-Host ("`r" + $line + (' ' * $pad)) -NoNewline -ForegroundColor DarkGray
+}
+
+function Clear-VolumeLine {
+    <#
+        把原地刷新的那一行彻底擦掉。
+
+        为什么必须显式擦：进度行是用 -NoNewline 写的，光标停在行中间。
+        只写一个换行符的话，内容是"结束"了，但那一行仍然带着最后一次
+        的读数留在屏幕上（用户回菜单后还能看到"按 C 取消"），因为再没有
+        任何东西会覆盖它。
+
+        擦法：回到行首，用空格铺满整行，再回到行首。不换行，交给调用方决定
+        后面要不要空行。
+    #>
+    param([int]$Width = 0)
+
+    if ($Width -le 0) { $Width = Get-ConsoleDisplayWidth }
+    $blank = ' ' * [Math]::Max(1, $Width - 1)
+    Write-Host ("`r" + $blank + "`r") -NoNewline
 }
 
 function ConvertTo-SplatArguments {
@@ -686,7 +816,7 @@ function Test-SemverSatisfies {
 # --- 进程树管理 -------------------------------------------------------------
 #
 # 为什么需要 Job 对象：npm 是 cmd.exe 派生的 node，node 再派生安装脚本。
-# 只 Kill cmd.exe 不会带走 node——实测关掉窗口后 node 仍在后台把 600 MB
+# 只 Kill cmd.exe 不会带走 node——实测关掉窗口后 node 仍在后台把几百 MB
 # 下完。把进程挂到带 KILL_ON_JOB_CLOSE 的 Job 上，PowerShell 进程一结束
 # （关窗、崩溃、被杀），句柄关闭，整个进程树一起结束。
 
@@ -838,9 +968,9 @@ function Invoke-NpmText {
     param(
         [Parameter(Mandatory)][string[]]$NpmArguments,
         [switch]$AllowFailure,
-        # 只有长任务（npm install）才显示进度条，避免把 npm view 的 JSON 刷屏。
+        # 只有长任务（npm install）才显示体积计数器，避免把 npm view 的 JSON 刷屏。
         [switch]$Stream,
-        # 进度条要采样的目录。为空则不显示进度。
+        # 体积计数器要采样的目录。为空则不显示进度。
         [string]$WatchPath = '',
         # 额外要计入的目录（npm cache 等）。
         [string[]]$WatchExtra = @(),
@@ -903,14 +1033,13 @@ function Invoke-NpmText {
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $outPos = 0L
         $errPos = 0L
-        $budgetBytes = [long]$script:DshLauncher.InstallBudgetMB * 1MB
         $script:__lastBytes = $null
         $script:__lastSampleSec = -1
 
         $showProgress = $Stream -and $WatchPath
 
         # 基线：目录里原本就有的东西（旧 runtime 残留、cache 里的旧包）
-        # 不能算进本次下载进度，否则一开局就显示几十个百分点。
+        # 不能算进本次落盘量，否则一开局就凭空多出几百 MB。
         $baselineBytes = 0L
         if ($showProgress) {
             $baselineBytes = Get-DirectorySizeBytes -Path $WatchPath
@@ -918,6 +1047,12 @@ function Invoke-NpmText {
                 if ($extra) { $baselineBytes += Get-DirectorySizeBytes -Path $extra }
             }
         }
+
+        $cancelHint = if ($AllowCancel) { '按 C 取消' } else { '' }
+
+        # 进度行一旦画过就必须擦掉，所以记一个"画过"的标记；中途抛异常时
+        # 也要靠它在 finally 里善后，不能只在正常结束的分支里处理。
+        $volumeLineShown = $false
 
         while (-not $process.HasExited) {
             if ((Get-Date) -gt $deadline) {
@@ -934,7 +1069,7 @@ function Invoke-NpmText {
             }
 
             if ($showProgress) {
-                # 采样本地已落盘体积，按 700 MB 折算。
+                # 采样本地已落盘体积，只报字节数，不折算百分比（分母没有可信来源）。
                 # 每 2 秒采一次：原生遍历实测约 0.75 秒，1 秒一次会有一半时间
                 # 在扫盘，和 npm 抢 IO 反而拖慢安装。
                 $tickSec = [int][math]::Floor($sw.Elapsed.TotalSeconds)
@@ -942,7 +1077,7 @@ function Invoke-NpmText {
                     $script:__lastSampleSec = $tickSec
 
                     # npm 分两段写盘：先下到 cache，再解压到 prefix。
-                    # 只量 prefix 会在整个下载阶段一直是 0%，所以两处都要算。
+                    # 只量 prefix 会在整个下载阶段一直是 0，所以两处都要算。
                     $bytes = Get-DirectorySizeBytes -Path $WatchPath
                     foreach ($extra in $WatchExtra) {
                         if ($extra) { $bytes += Get-DirectorySizeBytes -Path $extra }
@@ -951,17 +1086,18 @@ function Invoke-NpmText {
                     # 只算本次新增的部分。
                     $delta = $bytes - $baselineBytes
                     if ($delta -lt 0) { $delta = 0 }
-                    $script:__lastBytes = $delta
+
+                    # 取高水位。npm 解压完会清掉一部分临时文件，cache 也可能被
+                    # 回收，体积回落时数字不该往回跳——本行报的是"已完成多少"。
+                    if ($null -eq $script:__lastBytes -or $delta -gt $script:__lastBytes) {
+                        $script:__lastBytes = $delta
+                    }
                 }
 
                 $bytes = if ($null -ne $script:__lastBytes) { $script:__lastBytes } else { 0 }
-                $percent = if ($budgetBytes -gt 0) { [int][Math]::Floor($bytes * 100 / $budgetBytes) } else { -1 }
-                if ($percent -gt 92) { $percent = 92 }   # 剩下的留给校验
-                if ($percent -lt 0) { $percent = 0 }
-
-                $mb = [math]::Round($bytes / 1MB)
                 $ts = [timespan]::FromSeconds($tickSec).ToString('mm\:ss')
-                Write-ProgressBar -Percent $percent -Detail ("{0} MB / {1} MB   已用时 {2}   按 C 取消" -f $mb, $script:DshLauncher.InstallBudgetMB, $ts)
+                Write-VolumeLine -Bytes $bytes -Elapsed $ts -Hint $cancelHint
+                $volumeLineShown = $true
             }
             elseif ($Stream) {
                 # 没有可采样的目录时，退回增量回显 npm 输出。
@@ -978,6 +1114,12 @@ function Invoke-NpmText {
         }
 
         if ($showProgress) {
+            # 擦掉那一行再换行。只写换行的话，最后一次的读数会作为普通屏幕
+            # 内容留下来，用户回到菜单还能看到"已落盘 … 按 C 取消"。
+            if ($volumeLineShown) {
+                Clear-VolumeLine
+                $volumeLineShown = $false   # 已善后，finally 不要再擦一次
+            }
             Write-Host ''
         }
         elseif ($Stream) {
@@ -988,6 +1130,11 @@ function Invoke-NpmText {
         }
     }
     finally {
+        # 非正常路径（超时 throw、取消 break 之前抛错）也要擦掉残留行。
+        # 这里只做清理，不写换行——错误信息由上层输出。
+        if ($volumeLineShown) {
+            try { Clear-VolumeLine; Write-Host '' } catch { }
+        }
         if ($process) { $process.Dispose() }
         if ($jobHandle -ne [IntPtr]::Zero) { try { [DshProcessJob.Job]::Close($jobHandle) } catch { } }
     }
@@ -1009,7 +1156,9 @@ function Invoke-NpmText {
         throw "npm $($NpmArguments -join ' ') 失败（退出码 $exitCode）：`n$text"
     }
 
-    [pscustomobject]@{ Text = $text; ExitCode = $exitCode }
+    # 带上本次落盘字节数，调用方可以直接报"新增 XXX MB"，不必再扫一遍盘。
+    $written = if ($null -ne $script:__lastBytes) { [long]$script:__lastBytes } else { 0L }
+    [pscustomobject]@{ Text = $text; ExitCode = $exitCode; Bytes = $written }
 }
 
 function Get-PublishedVersions {
@@ -1268,10 +1417,10 @@ function Install-DshVersion {
         try { Initialize-DirectorySizeProbe } catch { }
     }
 
-    # npm 不提供下载体积，进度条按 InstallBudgetMB（700 MB）折算实际落盘大小。
-    # 实测装完 runtime 约 620 MB，所以进度会自然停在 85~90%，剩下的留给校验。
-    # 进度条同时看 runtime（解压落点）和 npm cache（下载落点），
-    # 两者都算才覆盖“先下载、后解压”两个阶段。
+    # 进度只报"已落盘多少字节"，不报百分比——两段式写盘没有可信的总量分母，
+    # 原因见 $script:DshLauncher 顶部的注释。
+    # 采样同时看 runtime（解压落点）和 npm cache（下载落点），
+    # 两者都算才覆盖"先下载、后解压"两个阶段。
     $watchArgs = @{}
     if (-not $Quiet) {
         $watchArgs['WatchPath'] = $runtime
@@ -1314,6 +1463,12 @@ function Install-DshVersion {
             '--no-save', '--no-audit', '--no-fund', '--loglevel=error'
         ) -Stream:(!$Quiet) -AllowCancel:$AllowCancel @watchArgs
 
+        # 回显本次实际新增的体积。进度行滚动时用户看不清最终值，
+        # 落成一条静态的 OK 行便于事后核对（也顺手验证了采样没跑偏）。
+        if (-not $Quiet -and $result.Bytes -gt 0) {
+            Write-Ok ("安装完成，本次新增 {0}" -f (Format-ByteSize -Bytes $result.Bytes))
+        }
+
         $installed = Get-InstalledDshVersion
         if (-not $installed) { throw '安装后仍读不到 DSH 版本，安装可能已失败。' }
         if ((Compare-Semver $installed $Version) -ne 0) {
@@ -1347,8 +1502,22 @@ function Install-DshVersion {
     }
 
     # 装好了：删掉备份，释放那几百 MB。
+    #
+    # 这一步以前是静默的，结果是安装结束后屏幕上只剩进度行最后那一帧
+    # （"已落盘 … 按 C 取消"）停在那里，看起来像还没结束、还等着按键。
+    # 现在先擦掉进度行，再用一条普通输出交代删了什么。
     if ($backedUp) {
-        try { Remove-Item $backupDir -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+        if (-not $Quiet) { Write-Note '正在删除旧版本备份…' }
+        try {
+            Remove-Item $backupDir -Recurse -Force -ErrorAction Stop
+            if (-not $Quiet) { Write-Ok '已删除旧版本备份，磁盘空间已释放' }
+        }
+        catch {
+            # 删不掉不是失败：新版本已经装好并验过了，只是多占几百 MB。
+            if (-not $Quiet) {
+                Write-Warn2 "旧版本备份未能删除，可手动删除：$backupDir"
+            }
+        }
     }
 
     return $installed
@@ -1557,7 +1726,7 @@ function Install-DshIfMissing {
         Write-Warn2 '未检测到已安装的 DSH'
     }
 
-    # 首次安装要下载约 600 MB，必须先问一句再动手。
+    # 首次安装要下载几百 MB，必须先问一句再动手。
     if (-not $Yes) {
         $answer = Read-ConfirmKey -Prompt "  是否现在下载并安装 DSH？" -Default 'Y'
         if ($answer -ne 'Y') {
@@ -1756,16 +1925,19 @@ function Register-DshInstance {
         # 参数名不能叫 Home：$HOME 是只读自动变量，变量名不区分大小写，
         # 绑定 -Home 会直接报 "Cannot overwrite variable Home"。
         [string]$LauncherHome = '',
-        [string]$DshHome = ''
+        [string]$DshHome = '',
+        # 绑定的局域网地址；空串表示只监听回环。
+        [string]$LanAddress = ''
     )
 
     $entries = @(Get-DshInstanceRegistry | Where-Object { $_.ProcessId -ne $ProcessId })
     $entries += [pscustomobject]@{
-        ProcessId = $ProcessId
-        Port      = $Port
-        Home      = $LauncherHome
-        DshHome   = $DshHome
-        StartedAt = (Get-Date).ToString('o')
+        ProcessId  = $ProcessId
+        Port       = $Port
+        Home       = $LauncherHome
+        DshHome    = $DshHome
+        LanAddress = $LanAddress
+        StartedAt  = (Get-Date).ToString('o')
     }
     Save-DshInstanceRegistry -Entries $entries
 }
@@ -1865,6 +2037,14 @@ function Get-DshInstances {
         }
         catch { }
 
+        # 登记表里可能记着这个实例绑定的局域网地址（空串=只监听回环）。
+        # 从 netstat 拿不到绑定地址的真实语义（0.0.0.0 与具体 IP 都显示在
+        # 对外地址那一列的不同位置），所以以启动时的登记为准。
+        $lanAddress = ''
+        if ($registered -and (Test-HasProperty $registered 'LanAddress')) {
+            $lanAddress = [string]$registered.LanAddress
+        }
+
         $instances += [pscustomobject]@{
             ProcessId   = $procId
             Name        = $name
@@ -1873,6 +2053,7 @@ function Get-DshInstances {
             CommandLine = $cmdLine
             Home        = if ($registered) { $registered.Home } else { '' }
             Registered  = [bool]$registered
+            LanAddress  = $lanAddress
             StartTime   = $startTime
             MemoryMb    = $memoryMb
             IsDsh       = $true
@@ -1992,16 +2173,153 @@ function Stop-DshProcess {
 # 启动服务
 # ---------------------------------------------------------------------------
 
+function Get-LanAddresses {
+    <#
+        列出可用于局域网访问的 IPv4 私有地址。
+
+        为什么用 NetworkInterface 而不是 Get-NetIPAddress：后者走 CIM，
+        实测 2033 ms；前者是纯 .NET，163 ms。而且 CIM 在某些受限环境会直接
+        抛"无法访问 CIM 资源"，这个功能和端口检测一样不能依赖它
+        （参见 Get-ListeningMap 的注释）。
+
+        过滤规则：
+          * 只要 OperationalStatus = Up 的网卡（拔掉的、禁用的都跳过）
+          * 排除 Loopback 类型和 127.0.0.0/8
+          * 排除 169.254.0.0/16 链路本地地址——那是 APIPA 自协商的，
+            同网段里别的机器未必能路由到，拿它当"局域网地址"是误导。
+            实测本机有 5 个这种地址（各种虚拟网卡 / PdaNet / 未连接的以太网），
+            而真正的局域网地址只有 1 个。
+          * 只保留 RFC1918 私有段：10/8、172.16/12、192.168/16
+
+        返回按"像局域网的程度"排序的列表：私有段优先，无线/有线次之。
+    #>
+    $result = @()
+
+    try {
+        foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            if ($nic.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) { continue }
+            if ($nic.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Loopback) { continue }
+
+            $props = $null
+            try { $props = $nic.GetIPProperties() } catch { continue }
+            if (-not $props) { continue }
+
+            foreach ($unicast in $props.UnicastAddresses) {
+                if ($unicast.Address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { continue }
+
+                $ip = $unicast.Address.ToString()
+                if ($ip -like '127.*') { continue }
+
+                $octets = @($ip.Split('.') | ForEach-Object { [int]$_ })
+                if ($octets.Count -ne 4) { continue }
+
+                # 链路本地（APIPA）
+                if ($octets[0] -eq 169 -and $octets[1] -eq 254) { continue }
+
+                $isPrivate = ($octets[0] -eq 10) -or
+                             ($octets[0] -eq 172 -and $octets[1] -ge 16 -and $octets[1] -le 31) -or
+                             ($octets[0] -eq 192 -and $octets[1] -eq 168)
+                if (-not $isPrivate) { continue }
+
+                $result += [pscustomobject]@{
+                    IP          = $ip
+                    Name        = $nic.Name
+                    Type        = [string]$nic.NetworkInterfaceType
+                    Prefix      = $unicast.PrefixLength
+                    IsWireless  = ($nic.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Wireless80211)
+                }
+            }
+        }
+    }
+    catch { }
+
+    # 无线优先：笔记本最常见的局域网接入方式，用户心里的"局域网地址"多半是它。
+    return @($result | Sort-Object -Property @{ Expression = 'IsWireless'; Descending = $true }, IP)
+}
+
+function Select-LanAddress {
+    <#
+        决定这次要不要绑局域网地址，以及绑哪个。
+
+        返回 $null 表示不绑（保持只监听回环的默认行为），否则返回选中的 IP。
+
+        -LanHost 指定了具体 IP 就直接用它（不校验是否属于本机，dsh 自己会拒绝
+        非法地址，那时报错信息比这里编的更有用）。
+        -Lan 表示"要开，但我来挑一个"：有多个候选时询问，只有一个就直接用。
+        都没给时保持原行为——默认不开，避免在公共 Wi-Fi 上把服务暴露出去。
+    #>
+    param(
+        [switch]$Lan,
+        [string]$LanHost = '',
+        [switch]$Yes
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($LanHost)) { return $LanHost.Trim() }
+    if (-not $Lan) { return $null }
+
+    $addresses = @(Get-LanAddresses)
+    if ($addresses.Count -eq 0) {
+        Write-Warn2 '没找到可用的局域网地址（可能没连网线也没连 Wi-Fi），仍用回环地址'
+        return $null
+    }
+    if ($addresses.Count -eq 1) {
+        Write-Note "局域网地址: $($addresses[0].IP)（$($addresses[0].Name)）"
+        return $addresses[0].IP
+    }
+
+    # 多个候选：非交互场景（脚本/计划任务）用第一个，别把任务卡在等待输入上。
+    if ($Yes -or -not (Test-InteractiveConsole)) { return $addresses[0].IP }
+
+    Write-Host ''
+    Write-Host '  选择局域网地址' -ForegroundColor Cyan
+    Write-Host ''
+    for ($i = 0; $i -lt $addresses.Count; $i++) {
+        $a = $addresses[$i]
+        Write-Host ("    [{0}]  {1,-16} {2}" -f ($i + 1), $a.IP, $a.Name) -ForegroundColor White
+    }
+    Write-Host ''
+    Write-Host '    按数字键选择，[回车] 用第一个' -ForegroundColor DarkGray
+
+    while ($true) {
+        $key = Read-MenuKey -Prompt '  请按键：'
+        Write-Host ''
+        if ([string]::IsNullOrEmpty($key)) { return $addresses[0].IP }
+
+        $n = 0
+        if ([int]::TryParse($key, [ref]$n) -and $n -ge 1 -and $n -le $addresses.Count) {
+            return $addresses[$n - 1].IP
+        }
+        Write-Warn2 "无效选项：$key（可用 1-$($addresses.Count)）"
+    }
+}
+
 function Start-DshWebServer {
     <#
         以分离进程启动 dsh web，轮询 stdout 直到拿到带 token 的 URL。
         返回 URL 与进程对象；进程不会随本脚本退出而结束。
+
+        -Host 为空时沿用 dsh 的默认绑定（只监听回环），行为与以前完全一致。
+        指定局域网地址时额外做两件事，缺一不可：
+
+          1. 给 dsh 传 --host <ip>。它只接受"某个本机网卡的具体地址"，
+             通配地址（0.0.0.0）会被明确拒绝，所以这里必须是具体 IP。
+          2. 设置 DSHW_TRUSTED_HOSTS，把 <ip>:<port> 和 <ip> 声明为受信 authority。
+             不设的话页面能打开（HTTP 200），但所有 /api/* 一律 401——
+             实测 dsh-whale-widget 插件自带一层信任栅栏，Host 不是回环
+             又没在 DSHW_TRUSTED_HOSTS 里声明时，它直接返回 403/401。
+             这个环境变量是子进程继承的，不需要改 dsh 配置。
+
+        注意绑到具体局域网 IP 之后回环就不可达了（实测 127.0.0.1 直接 refused），
+        这是 Windows 的绑定语义，不是本脚本能绕过的。所以 --host 只在你明确
+        要局域网访问时才会传，默认仍是回环。
     #>
     param(
         [Parameter(Mandatory)][string]$BinPath,
         [Parameter(Mandatory)][int]$Port,
         [Parameter(Mandatory)][string]$Workspace,
         [string]$DshHome = '',
+        # 要绑定的本机网卡地址；空串 = 不传 --host（默认回环）。
+        [string]$HostAddress = '',
         [int]$WaitSeconds = 90
     )
 
@@ -2010,32 +2328,71 @@ function Start-DshWebServer {
     $stdoutLog = Join-Path $script:DshLauncher.LogDir "dsh-web-$stamp.log"
     $stderrLog = Join-Path $script:DshLauncher.LogDir "dsh-web-$stamp.err.log"
 
-    $nodeExe = (Get-Command node -ErrorAction Stop).Source
+    # 确认 node 在 PATH 上。实际执行走 cmd.exe，靠的就是 PATH 解析，
+    # 所以这里只是提前给出可读的报错，不再拿它的路径去拼命令行。
+    $null = Get-Command node -ErrorAction Stop
+
+    $argList = @("`"$BinPath`"", 'web', '--no-open', '--port', "$Port")
+    if (-not [string]::IsNullOrWhiteSpace($HostAddress)) {
+        $argList += @('--host', $HostAddress)
+    }
+
+    # 由 cmd.exe 负责重定向，而不是 Start-Process -RedirectStandardOutput。
+    #
+    # 为什么：Start-Process 的重定向会用**独占**方式打开日志文件，而本脚本
+    # 要用 Read-TextShared（FileShare.ReadWrite）去读它，两边一碰就失败，
+    # 结果就是服务明明起来了、URL 也写进日志了，这里却一直读不到，最后
+    # 白等满 $WaitSeconds 秒再报"未输出 URL"。
+    # 实测复现：日志里已有 dsh web: http://192.168.101.32:3185/?token=…
+    # 但解析结果为空。cmd 的 > 重定向允许别的进程共享读，和 Invoke-NpmText
+    # 用的是同一条路。
+    $cmdLine = '/c node ' + ((@($argList) | ForEach-Object {
+        if ($_ -match '^\s|\s$') {
+            '"' + $_ + '"'
+        }
+        elseif ($_ -match '\s' -and -not ($_ -match '^".*"$')) {
+            '"' + $_ + '"'
+        }
+        else { $_ }
+    }) -join ' ') + ' > "' + $stdoutLog + '" 2> "' + $stderrLog + '"'
 
     $startArgs = @{
-        FilePath               = $nodeExe
-        ArgumentList           = @("`"$BinPath`"", 'web', '--no-open', '--port', "$Port")
-        WorkingDirectory       = $Workspace
-        RedirectStandardOutput = $stdoutLog
-        RedirectStandardError  = $stderrLog
-        WindowStyle            = 'Hidden'
-        PassThru               = $true
+        FilePath         = 'cmd.exe'
+        ArgumentList     = $cmdLine
+        WorkingDirectory = $Workspace
+        WindowStyle      = 'Hidden'
+        PassThru         = $true
     }
 
     # Start-Process 没法给子进程单独设环境变量，但子进程会继承父进程的。
-    # 这里临时改本进程的 DSH_HOME，启动后立刻还原，效果一样且不碰
+    # 这里临时改本进程的 DSH_HOME / DSHW_TRUSTED_HOSTS，启动后立刻还原，效果一样且不碰
     # BeginOutputReadLine（那个在 5.1 下会让进程静默退出，见 CONTRIBUTING）。
     $previousDshHome = $env:DSH_HOME
     $hadPreviousDshHome = Test-Path Env:\DSH_HOME
+    $previousTrusted = $env:DSHW_TRUSTED_HOSTS
+    $hadPreviousTrusted = Test-Path Env:\DSHW_TRUSTED_HOSTS
     try {
         if (-not [string]::IsNullOrWhiteSpace($DshHome)) {
             $env:DSH_HOME = $DshHome
         }
+
+        if (-not [string]::IsNullOrWhiteSpace($HostAddress)) {
+            # 两种形式都声明：带端口的（插件的权威比对用 host:port）
+            # 和不带端口的（只比对 hostname 的路径用）。
+            $declared = @("$HostAddress`:$Port", $HostAddress)
+            $existing = if ($hadPreviousTrusted -and $previousTrusted) { $previousTrusted.Trim() } else { '' }
+            $merged = if ($existing) { $existing + ',' + ($declared -join ',') } else { $declared -join ',' }
+            $env:DSHW_TRUSTED_HOSTS = $merged
+        }
+
         $process = Start-Process @startArgs
     }
     finally {
         if ($hadPreviousDshHome) { $env:DSH_HOME = $previousDshHome }
         else { Remove-Item Env:\DSH_HOME -ErrorAction SilentlyContinue }
+
+        if ($hadPreviousTrusted) { $env:DSHW_TRUSTED_HOSTS = $previousTrusted }
+        else { Remove-Item Env:\DSHW_TRUSTED_HOSTS -ErrorAction SilentlyContinue }
     }
 
     Write-Note "日志: $stdoutLog"
@@ -2067,8 +2424,24 @@ function Start-DshWebServer {
         throw "启动 dsh web 失败 $exited`n$detail"
     }
 
+    # 现在 $process 是 cmd.exe 的外壳 PID（为了能共享读日志，见上面的注释），
+    # 而登记/停止/内存统计要的都是**真正的 node PID**。从 netstat 反查：
+    # 这个端口上正在 LISTENING 的那个才是我们的服务。
+    $servicePid = 0
+    for ($i = 0; $i -lt 25; $i++) {
+        $map = Get-ListeningMap
+        if ($map.ContainsKey($Port)) { $servicePid = [int]$map[$Port]; break }
+        Start-Sleep -Milliseconds 200
+    }
+    if ($servicePid -le 0) {
+        throw "服务已打印 URL（$url），但在端口 $Port 上找不到监听进程，无法登记实例。"
+    }
+
     [pscustomobject]@{
         Url        = $url
+        HostAddress = $HostAddress
+        # 真正的服务进程（node）。Process 保留外壳，便于失败时收尾。
+        ServiceId  = $servicePid
         Process    = $process
         StdoutLog  = $stdoutLog
         StderrLog  = $stderrLog
@@ -2703,6 +3076,85 @@ function Get-LauncherAssetUrl {
     return $asset.browser_download_url
 }
 
+function Remove-OldLauncherBackups {
+    <#
+        清理 backup\ 下多余的版本备份，保留最近的若干个。
+
+        为什么要清：每次自更新都会把 12 个受管文件（约 200 KB）复制到
+        backup\<旧版本>\，而且【过去的任何时候都不删】。用户连更几轮之后
+        backup\ 里就攒下一串早就不可能再用的脚本副本。
+
+        为什么还留一份：更新本身出问题时要靠它回滚（Invoke-LauncherApplyPackage
+        的 catch 分支），另外用户想手动退回上一版也有东西可用。所以不是清空，
+        而是"只留最近 N 份"。
+
+        排序依据是目录名里的版本号（backup\1.2.3\ 这种），不是时间戳——
+        用户可能从别的目录拷文件进来，mtime 不可靠。无法解析名字的目录一律
+        保留，宁可多占几百 KB 也不误删用户自己放的东西。
+    #>
+    param(
+        [int]$KeepNewest = 1,
+        [switch]$Quiet
+    )
+
+    $root = Join-Path $script:DshLauncher.Home 'backup'
+    if (-not (Test-Path $root)) { return 0 }
+
+    $versioned = @()
+    $others = @()
+
+    foreach ($dir in @(Get-ChildItem -LiteralPath $root -Directory -Force -ErrorAction SilentlyContinue)) {
+        $name = $dir.Name
+        $parsed = $false
+        try { $null = ConvertTo-SemverParts $name; $parsed = $true } catch { }
+
+        if ($parsed) {
+            $versioned += [pscustomobject]@{ Dir = $dir; Version = $name }
+        }
+        else {
+            # 名字不是版本号：可能是用户自己建的子目录，不动它。
+            $others += $dir
+        }
+    }
+
+    if ($versioned.Count -le $KeepNewest) { return 0 }
+
+    # 按 semver 从新到旧排，保留前 KeepNewest 个，其余删掉。
+    $ordered = New-Object System.Collections.ArrayList
+    foreach ($item in $versioned) {
+        $inserted = $false
+        for ($i = 0; $i -lt $ordered.Count; $i++) {
+            if ((Compare-Semver $item.Version $ordered[$i].Version) -gt 0) {
+                $ordered.Insert($i, $item) | Out-Null
+                $inserted = $true
+                break
+            }
+        }
+        if (-not $inserted) { $ordered.Add($item) | Out-Null }
+    }
+
+    $removed = 0
+    $freedBytes = 0L
+    for ($i = $KeepNewest; $i -lt $ordered.Count; $i++) {
+        $target = $ordered[$i].Dir.FullName
+        try {
+            $freedBytes += (Get-DirectorySizeBytes -Path $target)
+            Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop
+            $removed++
+        }
+        catch {
+            # 删不掉就算了：多半是文件被占用。不影响主流程。
+            if (-not $Quiet) { Write-Warn2 "旧备份未能删除：$target" }
+        }
+    }
+
+    if (-not $Quiet -and $removed -gt 0) {
+        Write-Note ("已清理 $removed 个旧备份，释放 {0}" -f (Format-ByteSize -Bytes $freedBytes))
+    }
+
+    return $removed
+}
+
 function Invoke-LauncherApplyPackage {
     <#
         把一个已下载的启动器源码包应用到当前目录。
@@ -2800,6 +3252,11 @@ function Invoke-LauncherApplyPackage {
         }
         Write-Host ''
         Write-Note '重新打开启动器即可使用新版本。'
+
+        # 更新成功，把历史备份清一清（保留刚做的这一份供手动回退）。
+        # 原来这步完全不做，每更新一次就在 backup\ 下多留一个版本目录，
+        # 用户过几轮会看到一堆早已没用的旧脚本。
+        Remove-OldLauncherBackups -KeepNewest 1 -Quiet
         return 0
     }
     catch {
@@ -2913,4 +3370,159 @@ function Invoke-LauncherUpdate {
     finally {
         Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
     }
+}
+
+# ---------------------------------------------------------------------------
+# 启动时的更新检查
+#
+# 启动器本身和 DSH 本体各查一次，两者都不下载，只把"有新版本"记下来，
+# 菜单顶部显示一行提示，用户按 U / C 自己决定要不要装。
+#
+# 为什么不做成"自动装"：第一次装是 180 MB 下载 + 5~15 分钟解压，用户只是想
+# 打开菜单看一眼时被自动拖去装一个新版本是不能接受的。
+# ---------------------------------------------------------------------------
+
+function Get-RegistryDistTags {
+    <#
+        直接问 registry 要 dist-tags。返回 hashtable，取不到返回 $null。
+
+        为什么不用 `npm view`：它是 node 进程 + npm CLI 启动，实测单次
+        3.5 秒（`npm view ... dist-tags`）到 9.2 秒（`npm view ... versions`），
+        当启动检查用会把"双击到出菜单"拖长到十秒。
+        这个端点只回 67 字节 JSON，实测 0.25 秒解析完。
+
+        再退一步也不用拿完整的 corgi 文档：那是 378 KB，解析要 0.1~0.24 秒，
+        对只需要最新版本号来说纯属浪费。
+    #>
+    $uri = "https://registry.npmjs.org/-/package/$($script:DshLauncher.Package)/dist-tags"
+
+    try {
+        $response = Invoke-WebRequest -Uri $uri -UseBasicParsing -TimeoutSec 12 -ErrorAction Stop `
+            -Headers @{ 'User-Agent' = 'dsh-launcher'; 'Accept' = 'application/json' }
+
+        $tags = @{}
+        $parsed = $response.Content | ConvertFrom-Json
+        foreach ($p in $parsed.PSObject.Properties) { $tags[$p.Name] = [string]$p.Value }
+        return $tags
+    }
+    catch { return $null }
+}
+
+function Get-LatestDshVersionQuick {
+    <#
+        用 dist-tags 估一个"最新版本"，给启动检查用。
+
+        与 Get-LatestPublishedVersion 的区别：那个会翻全部 50 个版本、逐版本
+        查 engines 做 Node 兼容性筛选，要跑十几次 npm，适合真正安装前用。
+        启动检查只要知道"有没有比现在新的"就够了，所以这里取 dist-tags 里
+        semver 最大的那个，不做 engines 筛选——真装了会在 Install-DshVersion
+        里再校验一次，不会被塞进不兼容的版本。
+
+        宁可保守：取不到就返回 $null，菜单上不显示提示，绝不假冒有更新。
+    #>
+    $tags = Get-RegistryDistTags
+    if (-not $tags -or $tags.Count -eq 0) { return $null }
+
+    $best = $null
+    foreach ($version in $tags.Values) {
+        if ([string]::IsNullOrWhiteSpace($version)) { continue }
+        # dist-tags 里可能混着非版本号的垃圾值，先确认能解析。
+        try { $null = ConvertTo-SemverParts $version } catch { continue }
+        if ($null -eq $best -or (Compare-Semver $version $best) -gt 0) { $best = $version }
+    }
+    return $best
+}
+
+function Invoke-StartupUpdateCheck {
+    <#
+        启动时检查一次更新，结果缓存到 $script:__updateCheck。
+
+        -Quiet：不打印"检查中"之类的过程，只写缓存（菜单路径用它）。
+        -Force：忽略缓存重新查。
+
+        两条网络请求都带超时（各 12 秒），失败一律当成"没查到"，
+        不让网络问题阻断启动——用户可能就处在没网/代理挂掉的状态。
+    #>
+    param(
+        [switch]$Quiet,
+        [switch]$Force
+    )
+
+    if ($script:__updateCheck -and -not $Force) { return $script:__updateCheck }
+
+    $result = [pscustomobject]@{
+        Checked      = $false
+        LauncherNew  = $null   # 有新版时的版本号
+        DshNew       = $null   # 有新版时的版本号
+        DshCurrent   = $null
+        Error        = ''
+    }
+
+    if (-not $Quiet) { Write-Step '检查更新' }
+
+    # ----- 启动器 -----
+    if (Test-LauncherUpdateConfigured) {
+        try {
+            $release = Get-LauncherLatestRelease -AllowFailure
+            if ($release) {
+                $result.Checked = $true
+                if ((Compare-Semver $release.Version $script:DshLauncher.Version) -gt 0) {
+                    $result.LauncherNew = $release.Version
+                }
+            }
+        }
+        catch { }
+    }
+
+    # ----- DSH 本体 -----
+    # 没装 DSH 时不必查：反正要装最新版，菜单上写"未安装"更直接。
+    $currentDsh = Get-InstalledDshVersion
+    $result.DshCurrent = $currentDsh
+    if ($currentDsh) {
+        try {
+            $latestDsh = Get-LatestDshVersionQuick
+            if ($latestDsh) {
+                $result.Checked = $true
+                if ((Compare-Semver $latestDsh $currentDsh) -gt 0) {
+                    $result.DshNew = $latestDsh
+                }
+            }
+        }
+        catch { }
+    }
+
+    if (-not $Quiet) {
+        if (-not $result.Checked) {
+            Write-Warn2 '检查更新失败（网络不可达或代理异常），跳过'
+        }
+        elseif ($result.LauncherNew) {
+            Write-Ok "启动器有新版本 $($result.LauncherNew)（按 C 更新）"
+        }
+        elseif ($result.DshNew) {
+            Write-Ok "DSH 有新版本 $($result.DshNew)（按 U 更新）"
+        }
+        else {
+            Write-Ok '启动器与 DSH 都是最新'
+        }
+    }
+
+    $script:__updateCheck = $result
+    return $result
+}
+
+function Get-UpdateHintLines {
+    <#
+        把缓存里的检查结果变成菜单顶部要显示的行。没有更新就返回空数组。
+    #>
+    $c = $script:__updateCheck
+    if (-not $c) { return @() }
+
+    $lines = @()
+    if ($c.LauncherNew) {
+        $lines += "启动器 $($script:DshLauncher.Version) -> $($c.LauncherNew)  按 C 更新"
+    }
+    if ($c.DshNew) {
+        $lines += "DSH $($c.DshCurrent) -> $($c.DshNew)  按 U 更新"
+    }
+    return $lines
 }

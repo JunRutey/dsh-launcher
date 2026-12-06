@@ -218,10 +218,11 @@ try {
 
     $installed = Install-DshVersion -Version $targetVersion -AllowCancel
 
-    # ----- 校验（进度条的最后 10%）---------------------------------------
+    # ----- 校验 -----------------------------------------------------------
+    # 这里以前会画 95% / 100% 两帧进度条。百分比既然已经从安装阶段去掉，
+    # 校验阶段就不该再凭空补一个数——直接说在做什么、结果是什么。
     Write-Step '校验安装'
-    Write-ProgressBar -Percent 95 -Detail '校验安装文件…'
-    Write-Host ''
+    Write-Note '运行 dsh --version 确认可执行…'
 
     $binPath = Get-DshBinPath
     if (-not (Test-Path $binPath)) { throw "安装后找不到入口文件: $binPath" }
@@ -239,8 +240,7 @@ try {
     # 但实际装的东西是坏的，下次启动会按错误的记录去跑。
     Save-DshState -Version $installed -Channel $latest.Channel
 
-    Write-ProgressBar -Percent 100 -Detail "校验通过：dsh --version = $reported"
-    Write-Host ''
+    Write-Ok "校验通过：dsh --version = $reported"
     $didUpdate = $true
 
     Write-Host ''

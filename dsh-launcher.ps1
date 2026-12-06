@@ -44,7 +44,11 @@ $scriptDir = $PSScriptRoot
 $env:DSH_LAUNCHER_MENU = '1'
 
 function Invoke-DshAction {
-    param([Parameter(Mandatory)][string]$Name)
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        # 额外追加的参数（如局域网模式的 -Lan），与 $Rest 合并后一起转发。
+        [string[]]$ExtraArguments = @()
+    )
 
     $map = @{
         'start'  = 'start-dsh.ps1'
@@ -61,7 +65,7 @@ function Invoke-DshAction {
 
     Write-Host ''
     # 剩余参数转成 hashtable 再 splat，命名参数才不会退化成位置参数。
-    $splat = ConvertTo-SplatArguments -Arguments $Rest
+    $splat = ConvertTo-SplatArguments -Arguments (@($Rest) + @($ExtraArguments))
     & $scriptPath @splat
     $code = $LASTEXITCODE
     Write-Host ''
@@ -99,10 +103,17 @@ function Show-Menu {
     Write-Host "    版本  $versionText" -ForegroundColor Gray
     Write-Host "    服务  $serviceText" -ForegroundColor Gray
     Write-Host "    目录  $homeText" -ForegroundColor Gray
+
+    # 启动时检查到的更新提示。查一次就缓存，这里只读，不联网。
+    foreach ($hint in (Get-UpdateHintLines)) {
+        Write-Host "    更新  $hint" -ForegroundColor Yellow
+    }
+
     Write-Host ''
     Write-Host '  ─────────────────────────────────────────────────' -ForegroundColor DarkGray
     Write-Host ''
     Write-Host '    [S]  启动 DSH（自动打开浏览器）' -ForegroundColor White
+    Write-Host '    [L]  启动 DSH 并允许局域网访问' -ForegroundColor White
     Write-Host '    [T]  查看当前状态' -ForegroundColor White
     Write-Host '    [U]  更新 DSH（从 npm）' -ForegroundColor White
     Write-Host '    [P]  停止 DSH（多个实例时可选择）' -ForegroundColor White
@@ -157,6 +168,14 @@ if ($shortcutState -eq 'failed') {
     Write-Note '（快捷方式没建成，不影响使用；下次启动会再试）'
 }
 
+# 每次启动检查一次是否有新版本（启动器和 DSH 各一次）。
+#
+# 放在安装之前、菜单之前：只查不装，耗时约 1 秒（两条 HTTP，各带 12 秒超时），
+# 查到的结果会显示在菜单顶部的"更新"一行。没网也不影响启动。
+# 这里不加 -Quiet：首次运行（下面马上要装 DSH）时用户会看到"检查更新"，
+# 心里有数；失败也只说一句跳过。
+$null = Invoke-StartupUpdateCheck -Quiet:([bool](Get-InstalledDshVersion))
+
 # 没有 DSH 就先装好，再进菜单
 try {
     $null = Install-DshIfMissing -Quiet:$false
@@ -187,13 +206,19 @@ while ($true) {
 
     switch ($choice) {
         'S' { $null = Invoke-DshAction -Name 'start' }
+        'L' {
+            # 局域网模式：只对这一次启动生效，不记住偏好。
+            # 记成默认会把服务长期暴露在局域网上，换个网络（咖啡店 Wi-Fi）
+            # 就成了别人的入口，用户未必意识到。
+            $null = Invoke-DshAction -Name 'start' -ExtraArguments @('-Lan')
+        }
         'T' { $null = Invoke-DshAction -Name 'status' }
         'U' { $null = Invoke-DshAction -Name 'update' }
         'P' { $null = Invoke-DshAction -Name 'stop' }
         'C' { $null = Invoke-LauncherUpdate }
         'Q' { }
         default {
-            Write-Warn2 "无效选项：$choice（可用 S / T / U / P / C / Q）"
+            Write-Warn2 "无效选项：$choice（可用 S / L / T / U / P / C / Q）"
             Start-Sleep -Milliseconds 700
             continue
         }
@@ -201,8 +226,14 @@ while ($true) {
 
     if ($choice -eq 'Q') { break }
 
+    # 装完/更新完，缓存里的"有新版本"可能已经过时，强制重查一次，
+    # 免得菜单还挂着刚装完的那个版本。失败无所谓，只是提示不准。
+    if ($choice -in @('U', 'C')) {
+        $null = Invoke-StartupUpdateCheck -Quiet -Force
+    }
+
     # 执行完一屏操作后停一下，便于看清结果。
-    if ($choice -in @('S', 'T', 'U', 'P', 'C')) {
+    if ($choice -in @('S', 'L', 'T', 'U', 'P', 'C')) {
         Wait-AnyKey -Prompt '按任意键返回菜单…'
     }
 }
