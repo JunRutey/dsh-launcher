@@ -286,6 +286,22 @@ $servicePid = [int]$map[$Port]     # 这个才是 node
 
 这是 Windows 绑定语义，不是脚本能绕过的。因此局域网模式被设计成**每次启动显式选择**（菜单 `L` / `-Lan` / `-LanHost`），而不是持久化偏好。
 
+### 12e. 启动流程里不要再插中途提问
+
+`L` 和 `S` 必须都是「按一次 → 启动 → 自动打开浏览器」。v1.3.1 违反过这一条，代价是用户以为 `L` 坏了：
+
+`Select-DshHome` 原来的提问条件是「当前在实例目录 **或** 已有别的实例在跑」。第二项在真实使用中是**恒真**的——3080 上的常驻实例就是用户自己为了用 Web UI 开着的那一个——于是每次 `S` / `L` 都先弹一次 `[S] 共用 / [I] 独立`，必须再按一次 `S` 才继续。用真实控制台驱动菜单复现时看得很清楚：按 `L` 后停在「数据目录 请按键」，再按 `S` 才走到「启动 dsh web」。
+
+现在的规则：
+
+```powershell
+# 只有实例目录（dsh-launcher-a … -z）才问
+$isInstanceDir = ((Split-Path $script:DshLauncher.Home -Leaf) -match '-[a-z]$')
+if (-not $isInstanceDir) { return '' }        # 主目录 → 静默用共用
+```
+
+需要指定时由 `-DataDir shared|isolated` 显式给出，非交互场景也不会卡住。**新增任何会打断启动的提问前，先问一句：常驻实例的场景下它会不会每次都弹。**
+
 另外必须同时设置 `DSHW_TRUSTED_HOSTS`，否则页面能打开（HTTP 200）但所有 `/api/*`、`/dsh-whale/*` 一律被拒——
 
 ```

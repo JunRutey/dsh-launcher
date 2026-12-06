@@ -70,7 +70,7 @@ $script:DshLauncher = [pscustomobject]@{
     RecommendedHome = $script:RecommendedHome
 
     # 启动器自身的信息（与 DSH 版本无关）。
-    Version = '1.3.1'
+    Version = '1.3.2'
     # 发布仓库。自更新按这里拼 GitHub API 地址。
     RepoOwner = 'JunRutey'
     RepoName = 'dsh-launcher'
@@ -2479,21 +2479,45 @@ function Get-DshHomeChoices {
 
 function Select-DshHome {
     <#
-        启动时询问数据目录策略。非交互或 -Yes 时返回共用（保持原行为）。
-        返回选中的路径；空串表示不设 DSH_HOME，交给 DSH 自己决定。
+        决定这次启动用哪个数据目录。返回选中的路径；
+        空串表示不设 DSH_HOME，交给 DSH 自己决定（即共用 ~\.dsh）。
+
+        -Mode 由 start-dsh.ps1 的 -DataDir 传入，给出就不问，直接照办：
+          shared    共用（返回空串）
+          isolated  用本目录的 .dsh
+          空        没指定，走下面的自动判断
+
+        自动判断只在**实例目录**（dsh-launcher-a … -z）里询问。
+
+        为什么不把「已经有别的实例在跑」也当成询问条件（v1.3.1 及以前是）：
+        很多人的主目录实例是常驻的（DSH 本身就靠它跑着），于是每一次 S / L
+        启动都会弹一次「[S] 共用 / [I] 独立」，用户想按一次 L 就完事，
+        却必须再按一次 S 才能继续——反而像是 L 没生效。
+        共用数据目录本来就是默认且安全的选择，不该在常驻场景反复打断。
+        想给某个实例指定独立数据目录时，用 -DataDir isolated 明确说出来。
     #>
-    param([switch]$Yes, [string]$Preferred = '')
+    param(
+        [switch]$Yes,
+        [ValidateSet('', 'shared', 'isolated')][string]$Mode = ''
+    )
+
+    if ($Mode -eq 'shared') { return '' }
+    if ($Mode -eq 'isolated') {
+        $isolated = Join-Path $script:DshLauncher.Home '.dsh'
+        if (-not (Test-Path $isolated)) {
+            New-Item -ItemType Directory -Path $isolated -Force | Out-Null
+        }
+        return $isolated
+    }
 
     if ($Yes -or -not (Test-InteractiveConsole)) { return '' }
 
     $choices = Get-DshHomeChoices
 
-    # 只有在“多开场景”下才值得问：要么已经跑着别的实例，要么当前目录
-    # 本身就是 -a…-z 实例目录。单实例首次启动保持原来的静默行为，
-    # 不给用户凭空加一步。
+    # 只有在实例目录里才问：那种目录本身就是为多开隔离准备的，
+    # 问一句值得。主目录一律静默走共用，保证 S / L 都只按一次。
     $isInstanceDir = ((Split-Path $script:DshLauncher.Home -Leaf) -match '-[a-z]$')
-    $hasOtherInstances = (@(Get-DshInstances).Count -gt 0)
-    if (-not $isInstanceDir -and -not $hasOtherInstances) { return '' }
+    if (-not $isInstanceDir) { return '' }
 
     Write-Host ''
     Write-Host '  数据目录' -ForegroundColor Cyan

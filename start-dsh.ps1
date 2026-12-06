@@ -27,6 +27,13 @@
     显式指定要绑定的本机局域网地址（如 192.168.1.10）。
     指定后隐含开启 -Lan。
 
+.PARAMETER DataDir
+    这次启动用哪个数据目录。
+      shared    共用 ~\.dsh（默认）
+      isolated  用本目录下的 .dsh，适合多开做隔离测试
+    不指定时：主目录静默用共用；只有实例目录（dsh-launcher-a … -z）
+    才会交互询问一次。
+
 .PARAMETER Install
     强制重装当前记录的版本（修复用）。
 
@@ -44,6 +51,9 @@
 
 .EXAMPLE
     .\start-dsh.ps1 -LanHost 192.168.1.10 -NoBrowser
+
+.EXAMPLE
+    .\start-dsh.ps1 -DataDir isolated
 #>
 [CmdletBinding()]
 param(
@@ -52,6 +62,8 @@ param(
     [switch]$NoBrowser,
     [switch]$Lan,
     [string]$LanHost = '',
+    [ValidateSet('', 'shared', 'isolated')]
+    [string]$DataDir = '',
     [switch]$Install,
     [switch]$Yes,
     [int]$WaitSeconds = 90
@@ -173,8 +185,9 @@ try {
     Write-Note "工作区: $Workspace"
 
     # ----- 数据目录 -------------------------------------------------------
-    # 多开时用户可以选让实例共用 ~/.dsh 还是各用各的。
-    $dshHome = Select-DshHome -Yes:$Yes
+    # -DataDir 显式指定了就照办；没指定时主目录静默用共用，
+    # 只有实例目录（-a … -z）才会问一句，避免常驻实例把每次启动都打断。
+    $dshHome = Select-DshHome -Yes:$Yes -Mode $DataDir
     if ($dshHome) { Write-Note "数据目录: $dshHome（本实例独立）" }
     else { Write-Note "数据目录: 共用（默认）" }
 
