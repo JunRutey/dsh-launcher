@@ -1,7 +1,8 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-    一键把 DSH 更新到最新发行版，或从版本列表里挑一个装。
+    一键把 DSH 更新到最新发行版，或从版本列表里挑一个装；
+    也可以回退到之前用过的版本。
 
 .DESCRIPTION
     从 npm 解析已发布版本，与本机已安装版本比较。
@@ -29,6 +30,14 @@
 .PARAMETER AllowNodeMismatch
     忽略新版对 Node 版本的要求强制安装。通常不建议。
 
+.PARAMETER Rollback
+    回退模式：不从 npm 找新版本，而是列出本机以前用过、被换下来的版本
+    （记录在 state.json 的 history 里），用单键选一个装回去。
+    配合 -Yes 时直接回退到最近一个版本。
+
+.PARAMETER Version
+    直接指定要装的版本号，跳过一切选择。回退和"装某个特定旧版本"都用它。
+
 .PARAMETER Restart
     更新完成后自动启动服务（等价于接着运行 start-dsh.ps1）。
 
@@ -55,6 +64,8 @@ param(
     [switch]$Yes,
     [switch]$Force,
     [switch]$AllowNodeMismatch,
+    [switch]$Rollback,
+    [string]$Version = '',
     [switch]$Restart,
     [int]$Port = 0
 )
@@ -83,42 +94,83 @@ try {
     }
 
     # ----- 目标版本 -------------------------------------------------------
-    Write-Step "解析可用版本（渠道 $Channel）"
+    #
+    # 三条路，只有第一条要联网：
+    #   -Rollback    从 state.json 的历史里挑（回退）
+    #   -Version x   直接指名要哪一个（装某个特定旧版本）
+    #   默认         问 npm 要最新版，再让用户从新版本列表里挑
+    $targetVersion = ''
+    $channelUsed = $Channel
 
-    if ($Channel -ne 'auto') {
-        $latest = Get-LatestPublishedVersion -Channel $Channel
-    }
-    else {
-        # auto 模式：在兼容本机 Node 的版本里取最大；让函数自己跳过不兼容项。
-        $latest = Get-LatestPublishedVersion -Channel 'auto'
-    }
+    if ($Rollback) {
+        Write-Step '解析可回退的版本'
 
-    $targetVersion = $latest.Version
-
-    # 选版本：只查不装时不问；已安装过才谈得上“新版本”。
-    # 默认走选择器，命令行加 -Yes 跳过直接装最新。
-    if (-not $Check -and -not $Yes -and $current) {
-        $picked = Select-DshVersion -CurrentVersion $current -NodeVersion $nodeVersion
-        if (-not $picked) {
+        $history = @(Get-DshVersionHistory)
+        if ($history.Count -eq 0) {
             Write-Host ''
-            # 两种情况都返回 $null，但含义不同：没有更新的版本 vs 用户取消。
-            if (-not $script:LastSelectHadNewer) {
-                Write-Host "  已是最新发行版（当前 $current）" -ForegroundColor Green
-            }
-            else {
-                Write-Host '  已取消，未做任何改动' -ForegroundColor Yellow
-            }
+            Write-Warn2 '没有可回退的历史版本'
+            Write-Note '只记录了用本启动器装过、并被换下来的版本。第一次更新之后才会有历史。'
+            Write-Note '要装某个特定版本：.\update-dsh.ps1 -Version 0.2.9'
             Write-Host ''
             exit 0
         }
-        $targetVersion = $picked
-        Write-Ok "已选择 $targetVersion"
+
+        if ($Yes) {
+            $targetVersion = $history[0]
+            Write-Ok "回退到最近用过的版本 $targetVersion"
+        }
+        else {
+            $picked = Select-DshRollbackVersion -CurrentVersion $current
+            if (-not $picked) {
+                Write-Host ''
+                Write-Host '  已取消，未做任何改动' -ForegroundColor Yellow
+                Write-Host ''
+                exit 0
+            }
+            $targetVersion = $picked
+            Write-Ok "已选择 $targetVersion"
+        }
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($Version)) {
+        Write-Step "指定版本 $Version"
+        $trimmed = $Version.Trim().TrimStart('v', 'V')
+        try { $null = ConvertTo-SemverParts $trimmed } catch { throw "版本号 '$Version' 看不懂，应形如 0.2.9 或 0.3.0-alpha.1。" }
+        $targetVersion = $trimmed
+        Write-Ok "目标 $targetVersion"
     }
     else {
-        Write-Ok "最新发行版 $targetVersion"
-        if ($latest.PSObject.Properties.Name -contains 'Skipped') {
-            foreach ($skip in @($latest.Skipped)) {
-                if ($skip) { Write-Note "跳过 $skip" }
+        Write-Step "解析可用版本（渠道 $Channel）"
+
+        # auto 模式：在兼容本机 Node 的版本里取最大；让函数自己跳过不兼容项。
+        $latest = Get-LatestPublishedVersion -Channel $Channel
+        $targetVersion = $latest.Version
+        if ($latest.PSObject.Properties.Name -contains 'Channel') { $channelUsed = $latest.Channel }
+
+        # 选版本：只查不装时不问；已安装过才谈得上“新版本”。
+        # 默认走选择器，命令行加 -Yes 跳过直接装最新。
+        if (-not $Check -and -not $Yes -and $current) {
+            $picked = Select-DshVersion -CurrentVersion $current -NodeVersion $nodeVersion
+            if (-not $picked) {
+                Write-Host ''
+                # 两种情况都返回 $null，但含义不同：没有更新的版本 vs 用户取消。
+                if (-not $script:LastSelectHadNewer) {
+                    Write-Host "  已是最新发行版（当前 $current）" -ForegroundColor Green
+                }
+                else {
+                    Write-Host '  已取消，未做任何改动' -ForegroundColor Yellow
+                }
+                Write-Host ''
+                exit 0
+            }
+            $targetVersion = $picked
+            Write-Ok "已选择 $targetVersion"
+        }
+        else {
+            Write-Ok "最新发行版 $targetVersion"
+            if ($latest.PSObject.Properties.Name -contains 'Skipped') {
+                foreach ($skip in @($latest.Skipped)) {
+                    if ($skip) { Write-Note "跳过 $skip" }
+                }
             }
         }
     }
@@ -145,17 +197,27 @@ try {
     # ----- 比较 -----------------------------------------------------------
     $comparison = if ($current) { Compare-Semver $targetVersion $current } else { 1 }
 
+    # 回退和 -Version 本来就是奔着"不是最新"去的，不该被"默认不降级"挡住。
+    # $explicitTarget 为真时 -Force 的语义已经隐含在用户的明确请求里。
+    $explicitTarget = $Rollback -or (-not [string]::IsNullOrWhiteSpace($Version))
+
     if ($comparison -lt 0) {
-        Write-Warn2 "目标 $targetVersion 比已安装的 $current 更旧"
-        if (-not $Force) {
+        if ($explicitTarget) {
+            Write-Note "将降级 $current -> $targetVersion"
+        }
+        elseif (-not $Force) {
+            Write-Warn2 "目标 $targetVersion 比已安装的 $current 更旧"
             Write-Note '默认不降级。确实要装旧版本请加 -Force'
             Write-Host ''
             exit 0
         }
-        Write-Note '已指定 -Force，继续降级'
+        else {
+            Write-Warn2 "目标 $targetVersion 比已安装的 $current 更旧"
+            Write-Note '已指定 -Force，继续降级'
+        }
     }
 
-    if ($comparison -eq 0 -and -not $Force) {
+    if ($comparison -eq 0 -and -not $Force -and -not $explicitTarget) {
         Write-Host ''
         Write-Host '  已是最新发行版' -ForegroundColor Green
         Write-Host "  版本: $current"
@@ -163,9 +225,14 @@ try {
         exit 0
     }
 
+    if ($comparison -eq 0 -and $explicitTarget) {
+        # 选中的就是当前版本：重装一遍是修复手段，说明一下再继续。
+        Write-Note "目标就是当前版本 $current，将重装一遍"
+    }
+
     if ($Check) {
         Write-Host ''
-        Write-Host '  发现新版本（-Check 模式，未安装）' -ForegroundColor Yellow
+        Write-Host '  已确定目标版本（-Check 模式，未安装）' -ForegroundColor Yellow
         Write-Host "  当前: $current"
         Write-Host "  目标: $targetVersion"
         Write-Host ''
@@ -238,15 +305,26 @@ try {
     # state.json 放在校验**之后**写。
     # 之前是先写后校验：万一 dsh --version 对不上，state 里已经记成新版本，
     # 但实际装的东西是坏的，下次启动会按错误的记录去跑。
-    Save-DshState -Version $installed -Channel $latest.Channel
+    #
+    # Save-DshState 顺手把被换下来的版本记进 history，回退功能靠它。
+    # 回退装回来的版本不来自任何 dist-tag，channel 单独记一个 rollback。
+    $channelToSave = if ($Rollback) { 'rollback' } else { $channelUsed }
+    Save-DshState -Version $installed -Channel $channelToSave
 
     Write-Ok "校验通过：dsh --version = $reported"
     $didUpdate = $true
 
     Write-Host ''
-    Write-Host '  更新完成' -ForegroundColor Green
+    $doneTitle = if ($Rollback) { '  回退完成' } else { '  更新完成' }
+    Write-Host $doneTitle -ForegroundColor Green
     Write-Host "  版本: $installed"
     Write-Host ''
+
+    # 不满意度是更新之后才出现的情绪，所以在这里就把退路说清楚。
+    $remainingHistory = @(Get-DshVersionHistory)
+    if ($remainingHistory.Count -gt 0) {
+        Write-Note "可回退: $($remainingHistory -join ', ')（菜单按 R，或 .\update-dsh.ps1 -Rollback）"
+    }
 
     # ----- 重启 -----------------------------------------------------------
     if ($Restart) {

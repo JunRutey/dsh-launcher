@@ -70,7 +70,10 @@ $script:DshLauncher = [pscustomobject]@{
     RecommendedHome = $script:RecommendedHome
 
     # 启动器自身的信息（与 DSH 版本无关）。
-    Version = '1.3.2'
+    Version = '1.4.0'
+    # 记住多少个"以前用过的版本"供回退。每个只占一行 JSON，
+    # 留 10 个足够覆盖一次不满意的大更新，又不至于把 state.json 撑大。
+    VersionHistoryLimit = 10
     # 发布仓库。自更新按这里拼 GitHub API 地址。
     RepoOwner = 'JunRutey'
     RepoName = 'dsh-launcher'
@@ -1340,9 +1343,49 @@ function Save-DshState {
     if ($existing) {
         foreach ($p in $existing.PSObject.Properties) { $payload[$p.Name] = $p.Value }
     }
+
+    # ----- 版本历史 -------------------------------------------------------
+    #
+    # 记录“这次被换下来的版本”，供回退用。规则：
+    #   * 上一个记录版本排到历史最前；
+    #   * 新版本自己从历史里剔掉（它现在是用着的那个）；
+    #   * 去重、按上限截断。
+    #
+    # 于是更新 0.2.9 -> 0.3.0 之后历史是 [0.2.9]；回退到 0.2.9 之后
+    # 历史变成 [0.3.0]——再按一次 R 就回到 0.3.0，来回切换不会把历史弄丢。
+    #
+    # 这里只读 state.json 里记的版本，不用磁盘上的版本：调用方（update /
+    # start）都是在安装**之后**才写 state，此时磁盘已经是新版本了。
+    $previous = ''
+    if ($existing -and (Test-HasProperty $existing 'version')) {
+        $previous = [string]$existing.version
+    }
+
+    $history = @()
+    if ($existing -and (Test-HasProperty $existing 'history')) {
+        $history = @($existing.history)
+    }
+
+    $newHistory = @()
+    if ($previous -and $previous -ne $Version) { $newHistory += $previous }
+    foreach ($entry in $history) {
+        $hv = [string]$entry
+        if ([string]::IsNullOrWhiteSpace($hv)) { continue }
+        if ($hv -eq $Version) { continue }
+        if ($newHistory -contains $hv) { continue }
+        $newHistory += $hv
+    }
+
+    $limit = [int]$script:DshLauncher.VersionHistoryLimit
+    if ($limit -gt 0 -and $newHistory.Count -gt $limit) {
+        $newHistory = @($newHistory | Select-Object -First $limit)
+    }
+
     $payload['version'] = $Version
     $payload['channel'] = $Channel
     $payload['updatedAt'] = (Get-Date).ToString('o')
+    # 显式 @() 包一层：只有一个元素时 ConvertTo-Json 仍要写出数组。
+    $payload['history'] = @($newHistory)
 
     [pscustomobject]$payload | ConvertTo-Json | Set-Content -Path $script:DshLauncher.StateFile -Encoding UTF8
 }
@@ -1381,6 +1424,89 @@ function Get-DshRunVersion {
     }
     if ($installed) { return $installed }
     return $null
+}
+
+function Get-DshVersionHistory {
+    <#
+        以前用过、被换下来的版本，最近的在前。
+
+        只由 Save-DshState 维护。这里额外过滤两种条目，避免用户手改
+        state.json 或旧版 state 缺字段时把选择器弄脏：
+          * 等于当前版本的（它已经是现在用的那个）
+          * 解析不出 semver 的垃圾值
+    #>
+    $state = Get-DshState
+    if (-not $state -or -not (Test-HasProperty $state 'history')) { return @() }
+
+    $current = ''
+    if (Test-HasProperty $state 'version') { $current = [string]$state.version }
+
+    $result = @()
+    foreach ($entry in @($state.history)) {
+        $v = ([string]$entry).Trim()
+        if ([string]::IsNullOrWhiteSpace($v)) { continue }
+        if ($v -eq $current) { continue }
+        try { $null = ConvertTo-SemverParts $v } catch { continue }
+        if ($result -contains $v) { continue }
+        $result += $v
+    }
+    return @($result)
+}
+
+function Select-DshRollbackVersion {
+    <#
+        列出可回退的历史版本，让用户单键选一个。
+
+        返回选中的版本号；没有历史或用户取消返回 $null。
+        标号规则沿用其它选择器：1-9，之后 A-Z。
+
+        这里不预先校验 Node 兼容性：历史版本本来就在这台机器上跑过，
+        理论上仍然兼容；真不兼容会在安装/启动时明确报错，比现在为了
+        一次列表付几十次 npm 往返划算。
+    #>
+    param([string]$CurrentVersion = '')
+
+    if (-not $CurrentVersion) {
+        $CurrentVersion = [string](Get-DshRunVersion)
+    }
+
+    $history = @(Get-DshVersionHistory)
+    if ($history.Count -eq 0) { return $null }
+
+    $labels = @('1', '2', '3', '4', '5', '6', '7', '8', '9')
+    for ($code = 65; $code -le 90; $code++) { $labels += [string][char]$code }
+
+    $shown = @($history | Select-Object -First $labels.Count)
+
+    Write-Host ''
+    Write-Host '  可回退的版本（最近的在前）' -ForegroundColor Cyan
+    Write-Host ''
+    $currentText = if ([string]::IsNullOrWhiteSpace($CurrentVersion)) { '未安装' } else { $CurrentVersion }
+    Write-Host "    当前  $currentText" -ForegroundColor Green
+    Write-Host ''
+    for ($i = 0; $i -lt $shown.Count; $i++) {
+        Write-Host ("    [{0}]    {1}" -f $labels[$i], $shown[$i]) -ForegroundColor White
+    }
+    Write-Host ''
+    Write-Host '    [0]    取消（不做任何改动）' -ForegroundColor DarkGray
+    Write-Host ''
+    Write-Host '    按对应字母/数字键选择，[0] 取消' -ForegroundColor DarkGray
+    Write-Host ''
+
+    while ($true) {
+        $choice = Read-MenuKey -Prompt '  请按键：'
+        Write-Host ''
+
+        if ([string]::IsNullOrEmpty($choice)) { return $null }
+        if ($choice -eq '0') { return $null }
+
+        $idx = [array]::IndexOf($labels, $choice)
+        if ($idx -lt 0 -or $idx -ge $shown.Count) {
+            Write-Warn2 "无效选项：$choice"
+            continue
+        }
+        return $shown[$idx]
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -2237,16 +2363,100 @@ function Get-LanAddresses {
     return @($result | Sort-Object -Property @{ Expression = 'IsWireless'; Descending = $true }, IP)
 }
 
-function Select-LanAddress {
+function Get-AccessChoices {
     <#
-        决定这次要不要绑局域网地址，以及绑哪个。
+        启动时给用户挑的「从哪个地址访问」列表。
 
-        返回 $null 表示不绑（保持只监听回环的默认行为），否则返回选中的 IP。
+        原来的菜单把这件事拆成两个键：[S] 只监听本机、[L] 绑局域网地址。
+        但那是一次启动的两个互斥选项，摆成两个菜单项会让人以为它们是两件
+        不同的事，还得先想清楚自己要哪个再按——所以并到启动流程里问。
 
-        -LanHost 指定了具体 IP 就直接用它（不校验是否属于本机，dsh 自己会拒绝
-        非法地址，那时报错信息比这里编的更有用）。
-        -Lan 表示"要开，但我来挑一个"：有多个候选时询问，只有一个就直接用。
-        都没给时保持原行为——默认不开，避免在公共 Wi-Fi 上把服务暴露出去。
+        第一项永远是回环（默认），之后每个局域网地址一项。
+        每项返回 Key / Label / HostAddress / Desc：
+          HostAddress 空串 = 不传 --host（dsh 自己绑回环）
+    #>
+    $choices = @(
+        [pscustomobject]@{
+            Key         = '1'
+            HostAddress = ''
+            UrlHost     = '127.0.0.1'
+            Label       = '仅本机'
+            Desc        = 'http://127.0.0.1:<端口>，只在这台电脑上能打开（默认）'
+        }
+    )
+
+    $index = 2
+    foreach ($a in @(Get-LanAddresses)) {
+        $choices += [pscustomobject]@{
+            Key         = [string]$index
+            HostAddress = $a.IP
+            UrlHost     = $a.IP
+            Label       = $a.IP
+            Desc        = "$($a.Name) — 同一局域网内的手机/电脑也能打开"
+        }
+        $index++
+    }
+
+    return @($choices)
+}
+
+function Show-AccessPrompt {
+    <#
+        「从哪里访问」的实际渲染与读键。抽出来是为了 -Lan 多候选时复用。
+
+        标号按**这一屏**从 1 重新排：-Lan 只在多网卡场景进来，传进来的列表
+        不含「仅本机」，如果沿用 Get-AccessChoices 里的原始 Key，屏幕上会
+        出现「[2] [3] 而没有 [1]」，按 1 还会被判无效。
+    #>
+    param(
+        [Parameter(Mandatory)][array]$Choices,
+        [switch]$AllowLoopback
+    )
+
+    $rows = @()
+    $i = 0
+    foreach ($c in $Choices) {
+        $i++
+        $rows += [pscustomobject]@{ Key = [string]$i; HostAddress = $c.HostAddress; Label = $c.Label; Desc = $c.Desc }
+    }
+
+    Write-Host ''
+    Write-Host '  从哪里访问' -ForegroundColor Cyan
+    Write-Host ''
+    foreach ($c in $rows) {
+        Write-Host ("    [{0}]  {1}" -f $c.Key, $c.Label) -ForegroundColor White
+        Write-Host ("         {0}" -f $c.Desc) -ForegroundColor DarkGray
+    }
+    Write-Host ''
+    if ($AllowLoopback) {
+        Write-Host '    按数字键选择，[回车] 用仅本机' -ForegroundColor DarkGray
+    }
+    else {
+        Write-Host '    按数字键选择' -ForegroundColor DarkGray
+    }
+
+    $default = $rows[0].HostAddress
+
+    while ($true) {
+        $key = Read-MenuKey -Prompt '  请按键：'
+        Write-Host ''
+
+        if ([string]::IsNullOrEmpty($key)) { return $default }
+
+        foreach ($c in $rows) {
+            if ($key -eq $c.Key) { return $c.HostAddress }
+        }
+        Write-Warn2 "无效选项：$key（可用 1-$($rows.Count)）"
+    }
+}
+
+function Select-AccessAddress {
+    <#
+        启动时问一句「从哪里访问」，返回选中的 HostAddress（空串 = 仅本机）。
+
+        -LanHost 显式给了具体地址就照办，不问。
+        -Lan 表示"别问，挑一个局域网地址"——脚本/计划任务和原来的 [L] 用它。
+        -Yes 或非交互控制台一律按默认走，不阻塞。
     #>
     param(
         [switch]$Lan,
@@ -2255,42 +2465,34 @@ function Select-LanAddress {
     )
 
     if (-not [string]::IsNullOrWhiteSpace($LanHost)) { return $LanHost.Trim() }
-    if (-not $Lan) { return $null }
 
-    $addresses = @(Get-LanAddresses)
-    if ($addresses.Count -eq 0) {
-        Write-Warn2 '没找到可用的局域网地址（可能没连网线也没连 Wi-Fi），仍用回环地址'
-        return $null
-    }
-    if ($addresses.Count -eq 1) {
-        Write-Note "局域网地址: $($addresses[0].IP)（$($addresses[0].Name)）"
-        return $addresses[0].IP
-    }
+    $choices = @(Get-AccessChoices)
 
-    # 多个候选：非交互场景（脚本/计划任务）用第一个，别把任务卡在等待输入上。
-    if ($Yes -or -not (Test-InteractiveConsole)) { return $addresses[0].IP }
-
-    Write-Host ''
-    Write-Host '  选择局域网地址' -ForegroundColor Cyan
-    Write-Host ''
-    for ($i = 0; $i -lt $addresses.Count; $i++) {
-        $a = $addresses[$i]
-        Write-Host ("    [{0}]  {1,-16} {2}" -f ($i + 1), $a.IP, $a.Name) -ForegroundColor White
-    }
-    Write-Host ''
-    Write-Host '    按数字键选择，[回车] 用第一个' -ForegroundColor DarkGray
-
-    while ($true) {
-        $key = Read-MenuKey -Prompt '  请按键：'
-        Write-Host ''
-        if ([string]::IsNullOrEmpty($key)) { return $addresses[0].IP }
-
-        $n = 0
-        if ([int]::TryParse($key, [ref]$n) -and $n -ge 1 -and $n -le $addresses.Count) {
-            return $addresses[$n - 1].IP
+    # -Lan：不问，直接用一个局域网地址；没有候选就退回回环。
+    if ($Lan) {
+        $lanChoices = @($choices | Where-Object { $_.HostAddress })
+        if ($lanChoices.Count -eq 0) {
+            Write-Warn2 '没找到可用的局域网地址（可能没连网线也没连 Wi-Fi），仍用回环地址'
+            return ''
         }
-        Write-Warn2 "无效选项：$key（可用 1-$($addresses.Count)）"
+        if ($lanChoices.Count -eq 1) {
+            Write-Note "局域网地址: $($lanChoices[0].HostAddress)（$($lanChoices[0].Desc.Split(' —')[0])）"
+            return $lanChoices[0].HostAddress
+        }
+        if ($Yes -or -not (Test-InteractiveConsole)) { return $lanChoices[0].HostAddress }
+        # 有多个候选时还是要问一句：绑错网卡等于没开。
+        return (Show-AccessPrompt -Choices $lanChoices -AllowLoopback:$false)
     }
+
+    # 只有回环一项可选（没连网）时不必打断用户。
+    if ($choices.Count -eq 1) {
+        Write-Note '未找到局域网地址，只提供本机访问'
+        return ''
+    }
+
+    if ($Yes -or -not (Test-InteractiveConsole)) { return '' }
+
+    return (Show-AccessPrompt -Choices $choices -AllowLoopback:$true)
 }
 
 function Start-DshWebServer {

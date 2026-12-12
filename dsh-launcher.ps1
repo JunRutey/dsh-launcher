@@ -9,7 +9,7 @@
     按 Q 退出。
 
 .PARAMETER Action
-    跳过菜单直接执行某个操作：start / status / update / stop。
+    跳过菜单直接执行某个操作：start / status / update / rollback / stop。
     适合做快捷方式或脚本调用。
 
 .PARAMETER Rest
@@ -26,7 +26,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('start', 'status', 'update', 'stop')]
+    [ValidateSet('start', 'status', 'update', 'rollback', 'stop')]
     [string]$Action = '',
 
     [switch]$NoRelocate,
@@ -51,16 +51,23 @@ function Invoke-DshAction {
     )
 
     $map = @{
-        'start'  = 'start-dsh.ps1'
-        'status' = 'status-dsh.ps1'
-        'update' = 'update-dsh.ps1'
-        'stop'   = 'stop-dsh.ps1'
+        'start'    = 'start-dsh.ps1'
+        'status'   = 'status-dsh.ps1'
+        'update'   = 'update-dsh.ps1'
+        'rollback' = 'update-dsh.ps1'
+        'stop'     = 'stop-dsh.ps1'
     }
 
     $scriptPath = Join-Path $scriptDir $map[$Name]
     if (-not (Test-Path $scriptPath)) {
         Write-Fail "找不到脚本：$scriptPath"
         return 1
+    }
+
+    # rollback 复用 update-dsh.ps1：同一个脚本既能装新版也能装旧版，
+    # 区别只是加 -Rollback 让它从 state.json 的历史里挑目标版本。
+    if ($Name -eq 'rollback' -and $Rest -notcontains '-Rollback') {
+        $ExtraArguments = @('-Rollback') + @($ExtraArguments)
     }
 
     Write-Host ''
@@ -109,13 +116,22 @@ function Show-Menu {
         Write-Host "    更新  $hint" -ForegroundColor Yellow
     }
 
+    # 刚更新完、还没验证是否合意时，用户最需要知道的是"还能退回去"。
+    # 只读 state.json，不联网。
+    $history = @(Get-DshVersionHistory)
+    if ($history.Count -gt 0) {
+        $preview = @($history | Select-Object -First 2) -join '、'
+        if ($history.Count -gt 2) { $preview += " 等 $($history.Count) 个" }
+        Write-Host "    回退  $preview  按 R" -ForegroundColor Gray
+    }
+
     Write-Host ''
     Write-Host '  ─────────────────────────────────────────────────' -ForegroundColor DarkGray
     Write-Host ''
     Write-Host '    [S]  启动 DSH（自动打开浏览器）' -ForegroundColor White
-    Write-Host '    [L]  启动 DSH 并允许局域网访问' -ForegroundColor White
     Write-Host '    [T]  查看当前状态' -ForegroundColor White
     Write-Host '    [U]  更新 DSH（从 npm）' -ForegroundColor White
+    Write-Host '    [R]  回退到上一个版本' -ForegroundColor White
     Write-Host '    [P]  停止 DSH（多个实例时可选择）' -ForegroundColor White
     Write-Host ''
     Write-Host '    [C]  更新启动器自身' -ForegroundColor DarkGray
@@ -205,20 +221,20 @@ while ($true) {
     if ([string]::IsNullOrEmpty($choice)) { break }
 
     switch ($choice) {
+        # 启动只有这一个键：从哪里访问（仅本机 / 各个局域网地址）由
+        # start-dsh.ps1 在启动流程里列出来问，不再拆成 S / L 两个菜单项。
         'S' { $null = Invoke-DshAction -Name 'start' }
-        'L' {
-            # 局域网模式：只对这一次启动生效，不记住偏好。
-            # 记成默认会把服务长期暴露在局域网上，换个网络（咖啡店 Wi-Fi）
-            # 就成了别人的入口，用户未必意识到。
-            $null = Invoke-DshAction -Name 'start' -ExtraArguments @('-Lan')
-        }
+        # L 保留成 S 的同义词：菜单上不写了，但这个键在心里记熟了的人
+        # 按下去不该「无效选项」。它等价于以前的局域网模式。
+        'L' { $null = Invoke-DshAction -Name 'start' -ExtraArguments @('-Lan') }
         'T' { $null = Invoke-DshAction -Name 'status' }
         'U' { $null = Invoke-DshAction -Name 'update' }
+        'R' { $null = Invoke-DshAction -Name 'rollback' }
         'P' { $null = Invoke-DshAction -Name 'stop' }
         'C' { $null = Invoke-LauncherUpdate }
         'Q' { }
         default {
-            Write-Warn2 "无效选项：$choice（可用 S / L / T / U / P / C / Q）"
+            Write-Warn2 "无效选项：$choice（可用 S / T / U / R / P / C / Q）"
             Start-Sleep -Milliseconds 700
             continue
         }
@@ -228,12 +244,12 @@ while ($true) {
 
     # 装完/更新完，缓存里的"有新版本"可能已经过时，强制重查一次，
     # 免得菜单还挂着刚装完的那个版本。失败无所谓，只是提示不准。
-    if ($choice -in @('U', 'C')) {
+    if ($choice -in @('U', 'R', 'C')) {
         $null = Invoke-StartupUpdateCheck -Quiet -Force
     }
 
     # 执行完一屏操作后停一下，便于看清结果。
-    if ($choice -in @('S', 'L', 'T', 'U', 'P', 'C')) {
+    if ($choice -in @('S', 'L', 'T', 'U', 'R', 'P', 'C')) {
         Wait-AnyKey -Prompt '按任意键返回菜单…'
     }
 }

@@ -46,6 +46,14 @@ try {
         Write-Warn2 '尚未安装 DSH（运行更新脚本可安装）'
     }
 
+    # ----- 可回退的版本 ---------------------------------------------------
+    # 更新后不满意时，用户第一反应是来看"现在是什么版本、还能退回哪个"，
+    # 所以把历史也摆在这里，不用先去按 R 才知道有没有退路。
+    $history = @(Get-DshVersionHistory)
+    if ($history.Count -gt 0) {
+        Write-Note "可回退 $($history -join ', ')（菜单按 R）"
+    }
+
     # ----- Node -----------------------------------------------------------
     try {
         $nodeVersion = Get-LocalNodeVersion
