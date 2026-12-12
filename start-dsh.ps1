@@ -27,6 +27,16 @@
     显式指定要绑定的本机局域网地址（如 192.168.1.10），不再询问。
     指定后隐含开启局域网访问。
 
+.PARAMETER Tls
+    用 HTTPS 启动（本地自签 CA 签发证书），不再询问。
+    这是让 Chrome 等浏览器在局域网地址上开放麦克风/录音的前提：
+    http:// 的局域网地址不是"安全上下文"，navigator.mediaDevices
+    根本不存在，录音按钮点了会报错。
+
+.PARAMETER NoTls
+    用纯 HTTP 启动，不生成也不信任任何证书。
+    此时通过局域网地址访问将无法录音（127.0.0.1 除外）。
+
 .PARAMETER DataDir
     这次启动用哪个数据目录。
       shared    共用 ~\.dsh（默认）
@@ -54,6 +64,9 @@
 
 .EXAMPLE
     .\start-dsh.ps1 -DataDir isolated
+
+.EXAMPLE
+    .\start-dsh.ps1 -Lan -Tls -NoBrowser
 #>
 [CmdletBinding()]
 param(
@@ -62,6 +75,8 @@ param(
     [switch]$NoBrowser,
     [switch]$Lan,
     [string]$LanHost = '',
+    [switch]$Tls,
+    [switch]$NoTls,
     [ValidateSet('', 'shared', 'isolated')]
     [string]$DataDir = '',
     [switch]$Install,
@@ -191,12 +206,20 @@ try {
     if ($dshHome) { Write-Note "数据目录: $dshHome（本实例独立）" }
     else { Write-Note "数据目录: 共用（默认）" }
 
+    # ----- 连接方式 -------------------------------------------------------
+    # 先定协议再选地址：地址列表的说明文字要写成 https:// 还是 http://，
+    # 顺序反了会先显示 http:// 再实际跑 https，很误导。
+    Write-Step '选择连接方式'
+    $useTls = Select-AccessScheme -Tls:$Tls -NoTls:$NoTls -Yes:$Yes
+    if ($useTls) { Write-Note '使用 HTTPS（浏览器视为安全连接，可录音）' }
+    else { Write-Note '使用 HTTP（通过局域网地址打开时无法录音）' }
+
     # ----- 访问地址 -------------------------------------------------------
     # 一次启动只能绑一个地址（dsh web --host 只接受单个具体网卡地址，
     # 明确拒绝 0.0.0.0），所以这里把「本机」和各个局域网地址摆成一个列表
     # 让用户当场选，而不是在菜单里预先把它们拆成两个键。
     Write-Step '选择访问地址'
-    $lanAddress = Select-AccessAddress -Lan:$Lan -LanHost $LanHost -Yes:$Yes
+    $lanAddress = Select-AccessAddress -Lan:$Lan -LanHost $LanHost -Https:$useTls -Yes:$Yes
     if ($lanAddress) {
         Write-Note "局域网访问已开启，绑定 $lanAddress"
     }
@@ -204,34 +227,99 @@ try {
         Write-Note '仅本机访问（127.0.0.1）'
     }
 
+    # ----- 证书 -----------------------------------------------------------
+    # 证书要覆盖「所有可能被访问的地址」，而不只是绑定的那一个：
+    # 绑了局域网时本机也想用 127.0.0.1 打开，而 SAN 里没有它就会报警。
+    $tlsInfo = $null
+    if ($useTls) {
+        Write-Step '准备 HTTPS 证书'
+
+        $tlsHosts = @('localhost', '127.0.0.1')
+        if ($lanAddress) { $tlsHosts += $lanAddress }
+        # 其余局域网地址一并纳入：换网线、换 Wi-Fi 之后不必再信任一次。
+        foreach ($a in @(Get-LanAddresses)) { $tlsHosts += $a.IP }
+        $tlsHosts += (Get-LocalHostNames)
+        $tlsHosts = @($tlsHosts | Where-Object { $_ } | Select-Object -Unique)
+
+        try {
+            $tlsInfo = Initialize-DshTls -Hosts $tlsHosts -TrustCa
+        }
+        catch {
+            throw "准备 HTTPS 证书失败：$($_.Exception.Message)`n只想用 HTTP 时，启动时选「纯 HTTP」或加 -NoTls。"
+        }
+
+        if (-not $tlsInfo.Trusted) {
+            # 能跑 HTTPS 但没被信任 == 浏览器照样拦，等于没解决录音问题。
+            # 必须说出来，而不是默默报成功。
+            Write-Warn2 '本地 CA 尚未加入受信任根，浏览器仍会提示证书无效'
+            Write-Note 'Windows 会弹「安全警告」框，需要你点「是」才会真正信任。'
+            Write-Note "也可以稍后手动导入：$($tlsInfo.CaPath)"
+        }
+
+        Save-DshStateExtra -Extra @{ tlsEnabled = $true }
+    }
+    else {
+        Save-DshStateExtra -Extra @{ tlsEnabled = $false }
+    }
+
     # ----- 启动 -----------------------------------------------------------
     Write-Step "启动 dsh web"
-    $launch = Start-DshWebServer -BinPath $binPath -Port $Port -Workspace $Workspace -DshHome $dshHome -HostAddress $lanAddress -WaitSeconds $WaitSeconds
+    $launchArgs = @{
+        BinPath     = $binPath
+        Port        = $Port
+        Workspace   = $Workspace
+        DshHome     = $dshHome
+        HostAddress = $lanAddress
+        WaitSeconds = $WaitSeconds
+    }
+    if ($tlsInfo) {
+        $launchArgs['TlsCertPath'] = $tlsInfo.CertPath
+        $launchArgs['TlsKeyPath'] = $tlsInfo.KeyPath
+    }
+    $launch = Start-DshWebServer @launchArgs
     Write-Ok "服务已就绪 (PID $($launch.ServiceId))"
 
     # 登记到实例表，之后停服务/状态查询靠它识别归属（不依赖 CIM）。
-    Register-DshInstance -ProcessId $launch.ServiceId -Port $Port -LauncherHome $script:DshLauncher.Home -DshHome $dshHome -LanAddress $lanAddress
+    # 顺带记下是否 HTTPS：状态脚本要按它显示协议，不能一律猜 http。
+    Register-DshInstance -ProcessId $launch.ServiceId -Port $Port -LauncherHome $script:DshLauncher.Home -DshHome $dshHome -LanAddress $lanAddress -UseTls $useTls
 
     # ----- 打开浏览器 -----------------------------------------------------
     Write-Host ''
     Write-Host '  DSH Web UI 已启动' -ForegroundColor Green
     Write-Host "  版本: $version"
     Write-Host "  端口: $Port"
+    Write-Host "  协议: $(if ($useTls) { 'HTTPS' } else { 'HTTP' })"
     Write-Host "  地址: $($launch.Url)"
 
     if ($lanAddress) {
         # 局域网地址要让用户能直接复制到手机/另一台机器上，
         # token 必须带上，否则对方只能拿到 401。
+        #
+        # 协议跟着实际监听走（$launch.Url 已由 dsh 打印），不能再写死 http：
+        # 启用 TLS 后写 http:// 会让对方连上去直接失败。
         $lanUrl = $null
-        if ($launch.Url -match '^(https?://[^/]+)(/.*)?$') {
+        if ($launch.Url -match '^(https?)://[^/]+(/.*)?$') {
+            $scheme = $Matches[1]
             $path = if ($Matches[2]) { $Matches[2] } else { '/' }
-            $lanUrl = "http://$lanAddress`:$Port$path"
+            $lanUrl = "$scheme`://$lanAddress`:$Port$path"
         }
         Write-Host ''
         Write-Host '  局域网访问' -ForegroundColor Cyan
         Write-Host "  地址: $lanUrl"
         Write-Note '同一局域网内的手机/电脑用这个地址打开即可'
         Write-Note '注意：地址里带一次性 token，不要发到公共群聊'
+
+        if ($useTls) {
+            if ($tlsInfo -and $tlsInfo.Trusted) {
+                Write-Note 'HTTPS 已就绪：对方浏览器打开即为安全连接，可录音'
+            }
+            else {
+                Write-Note '提示：本机 CA 未受信任时，对方浏览器会先提示证书风险'
+            }
+        }
+        else {
+            Write-Note 'HTTP 下对方浏览器不允许录音（麦克风 API 不可用）'
+        }
     }
 
     $otherCount = @(Get-DshInstances).Count

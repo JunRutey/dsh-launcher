@@ -70,7 +70,7 @@ $script:DshLauncher = [pscustomobject]@{
     RecommendedHome = $script:RecommendedHome
 
     # 启动器自身的信息（与 DSH 版本无关）。
-    Version = '1.4.0'
+    Version = '1.5.0'
     # 记住多少个"以前用过的版本"供回退。每个只占一行 JSON，
     # 留 10 个足够覆盖一次不满意的大更新，又不至于把 state.json 撑大。
     VersionHistoryLimit = 10
@@ -2053,7 +2053,9 @@ function Register-DshInstance {
         [string]$LauncherHome = '',
         [string]$DshHome = '',
         # 绑定的局域网地址；空串表示只监听回环。
-        [string]$LanAddress = ''
+        [string]$LanAddress = '',
+        # 是否以 HTTPS 启动。状态脚本据此显示协议，不能一律猜 http。
+        [bool]$UseTls = $false
     )
 
     $entries = @(Get-DshInstanceRegistry | Where-Object { $_.ProcessId -ne $ProcessId })
@@ -2063,6 +2065,7 @@ function Register-DshInstance {
         Home       = $LauncherHome
         DshHome    = $DshHome
         LanAddress = $LanAddress
+        UseTls     = $UseTls
         StartedAt  = (Get-Date).ToString('o')
     }
     Save-DshInstanceRegistry -Entries $entries
@@ -2171,6 +2174,13 @@ function Get-DshInstances {
             $lanAddress = [string]$registered.LanAddress
         }
 
+        # 同理，协议也只能以启动时的登记为准：netstat 看不出 TLS。
+        # 老登记项没有这个字段，按 HTTP 处理（那时的默认）。
+        $useTls = $false
+        if ($registered -and (Test-HasProperty $registered 'UseTls')) {
+            $useTls = [bool]$registered.UseTls
+        }
+
         $instances += [pscustomobject]@{
             ProcessId   = $procId
             Name        = $name
@@ -2180,6 +2190,9 @@ function Get-DshInstances {
             Home        = if ($registered) { $registered.Home } else { '' }
             Registered  = [bool]$registered
             LanAddress  = $lanAddress
+            UseTls      = $useTls
+            # 给调用方直接可用的协议字符串，省得每处都写三元判断。
+            Scheme      = if ($useTls) { 'https' } else { 'http' }
             StartTime   = $startTime
             MemoryMb    = $memoryMb
             IsDsh       = $true
@@ -2375,13 +2388,17 @@ function Get-AccessChoices {
         每项返回 Key / Label / HostAddress / Desc：
           HostAddress 空串 = 不传 --host（dsh 自己绑回环）
     #>
+    param([switch]$Https)
+
+    $scheme = if ($Https) { 'https' } else { 'http' }
+
     $choices = @(
         [pscustomobject]@{
             Key         = '1'
             HostAddress = ''
             UrlHost     = '127.0.0.1'
             Label       = '仅本机'
-            Desc        = 'http://127.0.0.1:<端口>，只在这台电脑上能打开（默认）'
+            Desc        = "$scheme`://127.0.0.1:<端口>，只在这台电脑上能打开（默认）"
         }
     )
 
@@ -2461,12 +2478,13 @@ function Select-AccessAddress {
     param(
         [switch]$Lan,
         [string]$LanHost = '',
+        [switch]$Https,
         [switch]$Yes
     )
 
     if (-not [string]::IsNullOrWhiteSpace($LanHost)) { return $LanHost.Trim() }
 
-    $choices = @(Get-AccessChoices)
+    $choices = @(Get-AccessChoices -Https:$Https)
 
     # -Lan：不问，直接用一个局域网地址；没有候选就退回回环。
     if ($Lan) {
@@ -2493,6 +2511,70 @@ function Select-AccessAddress {
     if ($Yes -or -not (Test-InteractiveConsole)) { return '' }
 
     return (Show-AccessPrompt -Choices $choices -AllowLoopback:$true)
+}
+
+function Select-AccessScheme {
+    <#
+        决定这次用 HTTP 还是 HTTPS，返回 $true 表示用 HTTPS。
+
+        为什么要有这一问：
+
+          HTTPS 是"能不能在浏览器里录音"的前提，但同时有两个代价——
+          首次启用会把一张本地 CA 装进你的受信任根（Windows 会弹一次
+          确认框），并且浏览器会对器局域网地址显示为"受信任"。这属于
+          改动了系统信任设置，不能替用户静默决定，所以要问。
+
+        默认值：
+          * -NoTls 明确关掉
+          * -Tls 明确打开
+          * 都没有时按上次的选择（记在 state.json），默认 HTTPS。
+            之所以默认 HTTPS：录音是这套启动器的主要用途之一，
+            而 HTTP 下局域网地址一定录不了音，是个"看上去能用、实际不能用"
+            的状态，比多问一句更糟。
+    #>
+    param(
+        [switch]$Tls,
+        [switch]$NoTls,
+        [switch]$Yes
+    )
+
+    if ($NoTls) { return $false }
+    if ($Tls) { return $true }
+
+    # 记住上次的选择：用户既然特意关过，下次不要再问一遍。
+    $state = Get-DshState
+    $defaultHttps = $true
+    if ($state -and (Test-HasProperty $state 'tlsEnabled')) {
+        $defaultHttps = [bool]$state.tlsEnabled
+    }
+
+    if ($Yes -or -not (Test-InteractiveConsole)) { return $defaultHttps }
+
+    Write-Host ''
+    Write-Host '  连接方式' -ForegroundColor Cyan
+    Write-Host ''
+    Write-Host '    [1]  HTTPS + 本地证书（推荐）' -ForegroundColor White
+    Write-Host '         浏览器视为安全连接，局域网设备也能录音/调用麦克风' -ForegroundColor DarkGray
+    Write-Host '         首次启用会把本启动器的本地 CA 加入当前用户的受信任根' -ForegroundColor DarkGray
+    Write-Host '         （Windows 会弹一次确认框，需要你点“是”）' -ForegroundColor DarkGray
+    Write-Host ''
+    Write-Host '    [2]  纯 HTTP' -ForegroundColor White
+    Write-Host '         不装任何证书；但通过局域网地址打开时浏览器不给麦克风，' -ForegroundColor DarkGray
+    Write-Host '         录音不可用（127.0.0.1 除外）' -ForegroundColor DarkGray
+    Write-Host ''
+
+    $defaultKey = if ($defaultHttps) { '1' } else { '2' }
+    Write-Host "    按数字键选择，[回车] 用 $defaultKey" -ForegroundColor DarkGray
+
+    while ($true) {
+        $key = Read-MenuKey -Prompt '  请按键：'
+        Write-Host ''
+
+        if ([string]::IsNullOrEmpty($key)) { return $defaultHttps }
+        if ($key -eq '1') { return $true }
+        if ($key -eq '2') { return $false }
+        Write-Warn2 "无效选项：$key（可用 1-2）"
+    }
 }
 
 function Start-DshWebServer {
@@ -2522,6 +2604,10 @@ function Start-DshWebServer {
         [string]$DshHome = '',
         # 要绑定的本机网卡地址；空串 = 不传 --host（默认回环）。
         [string]$HostAddress = '',
+        # TLS：给出这两个路径就启用 HTTPS，空串 = 纯 HTTP。
+        # 由 Initialize-DshTls 生成，这里只管把参数传给 dsh。
+        [string]$TlsCertPath = '',
+        [string]$TlsKeyPath = '',
         [int]$WaitSeconds = 90
     )
 
@@ -2537,6 +2623,13 @@ function Start-DshWebServer {
     $argList = @("`"$BinPath`"", 'web', '--no-open', '--port', "$Port")
     if (-not [string]::IsNullOrWhiteSpace($HostAddress)) {
         $argList += @('--host', $HostAddress)
+    }
+
+    # HTTPS。两个参数必须成对出现，否则 dsh 会直接报错退出，
+    # 所以这里额外挡一层：只给一个就当没给，由调用方负责报错。
+    if (-not [string]::IsNullOrWhiteSpace($TlsCertPath) -and
+        -not [string]::IsNullOrWhiteSpace($TlsKeyPath)) {
+        $argList += @('--tls-cert', $TlsCertPath, '--tls-key', $TlsKeyPath)
     }
 
     # 由 cmd.exe 负责重定向，而不是 Start-Process -RedirectStandardOutput。
@@ -2607,7 +2700,8 @@ function Start-DshWebServer {
 
         if (Test-Path $stdoutLog) {
             $text = Read-TextShared -Path $stdoutLog
-            $match = [regex]::Match($text, 'dsh web:\s*(http://\S+)')
+            # https? 都要认：启用 TLS 后 dsh 打印的是 https://…
+            $match = [regex]::Match($text, 'dsh web:\s*(https?://\S+)')
             if ($match.Success) { $url = $match.Groups[1].Value; break }
         }
 
@@ -2647,6 +2741,890 @@ function Start-DshWebServer {
         Process    = $process
         StdoutLog  = $stdoutLog
         StderrLog  = $stderrLog
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 局域网 HTTPS
+# ---------------------------------------------------------------------------
+#
+# 为什么需要 HTTPS：
+#
+#   Chrome 只在"安全上下文"（secure context）里向网页开放 getUserMedia，
+#   也就是 navigator.mediaDevices。通过局域网 IP + http:// 打开的页面不是
+#   安全上下文（只有 http://localhost 和 127.0.0.1 被特例放行），于是
+#   navigator.mediaDevices 直接是 undefined、录音按钮一点就报错。
+#   同一台机器上用 127.0.0.1 能录音、换到手机上的 192.168.x.x 就不能，
+#   正是这个原因。
+#
+#   把服务换成 https、并让浏览器信任这张证书，局域网地址就同属安全上下文，
+#   录音、剪贴板、Service Worker 这些受限 API 随即可用。
+#
+# 证书策略：本地自建 CA 签发，而不是"一条自签叶子证书"。
+#
+#   直接自签叶子证书也能跑 HTTPS，但有两个坑：
+#
+#     1. 叶子证书一旦重新签发（换了 IP、过期重生成），浏览器要重新信任一次；
+#        而 CA 只要信任一次，之后按需重签叶子都不用再动浏览器。
+#     2. 叶子的 SAN 里必须列全"可能被访问的地址"。局域网 IP 是 DHCP 给的，
+#        换路由器、换网络都会变；用 CA 就能在每次启动时按当前 IP 重签，
+#        而不用重新走一遍"信任证书"的步骤。
+#
+#   所以这里生成两样东西，都放在 <launcher>\tls\ 下：
+#
+#     dsh-ca.crt          本地 CA 的公钥（PEM），用来装进信任根
+#     dsh-ca.key          本地 CA 的私钥（PKCS#1 PEM），只在本机签叶子用
+#     dsh-lan.crt         服务器证书链（叶子 + CA，PEM）——交给 dsh --tls-cert
+#     dsh-lan.key         服务器私钥（PKCS#1 PEM）——交给 dsh --tls-key
+#
+#   私钥文件只放在当前用户目录里，并用 ACL 收窄到本人可读。
+
+$script:DshTlsDirName = 'tls'
+
+function Get-DshTlsDir {
+    Join-Path $script:DshLauncher.Home $script:DshTlsDirName
+}
+
+function Get-DshTlsPaths {
+    $dir = Get-DshTlsDir
+    [pscustomobject]@{
+        Dir       = $dir
+        CaCrt     = Join-Path $dir 'dsh-ca.crt'
+        CaKey     = Join-Path $dir 'dsh-ca.key'
+        ServerCrt = Join-Path $dir 'dsh-lan.crt'
+        ServerKey = Join-Path $dir 'dsh-lan.key'
+        StateFile = Join-Path $dir 'dsh-tls.json'
+    }
+}
+
+function ConvertTo-DerLength {
+    <#
+        DER 长度字段。短形式（<128）一字节，长形式 0x80|n 后跟 n 字节大端。
+        自己写是因为 Windows PowerShell 5.1 里拿不到现成的 DER 编码器。
+    #>
+    param([Parameter(Mandatory)][int]$Length)
+
+    if ($Length -lt 128) { return , ([byte[]]@([byte]$Length)) }
+
+    $bytes = @()
+    $value = $Length
+    while ($value -gt 0) {
+        $bytes = @([byte]($value -band 0xFF)) + $bytes
+        $value = [math]::Floor($value / 256)
+    }
+    return , ([byte[]](@([byte](0x80 -bor $bytes.Count)) + $bytes))
+}
+
+function New-DerTlv {
+    <#
+        DER 的 tag-length-value 三元组。
+    #>
+    param(
+        [Parameter(Mandatory)][byte]$Tag,
+        [Parameter(Mandatory)][byte[]]$Content
+    )
+
+    $lenBytes = ConvertTo-DerLength -Length $Content.Length
+    $out = New-Object byte[] (1 + $lenBytes.Length + $Content.Length)
+    $out[0] = $Tag
+    [Array]::Copy($lenBytes, 0, $out, 1, $lenBytes.Length)
+    [Array]::Copy($Content, 0, $out, (1 + $lenBytes.Length), $Content.Length)
+    return , $out
+}
+
+function New-DerInteger {
+    <#
+        DER INTEGER。入参是大端字节序的绝对值（即 RFC 3447 里各参数的自然序）。
+        RSAParameters 给的是小端序，调用方负责先翻转。
+    #>
+    param([Parameter(Mandatory)][byte[]]$Value)
+
+    # 去掉前导 0，但至少留一字节。
+    $i = 0
+    while ($i -lt ($Value.Length - 1) -and $Value[$i] -eq 0) { $i++ }
+    $body = New-Object byte[] ($Value.Length - $i)
+    [Array]::Copy($Value, $i, $body, 0, $body.Length)
+
+    # 最高位是 1 时 DER 要求补一个 0x00，否则会被读成负数。
+    if (($body[0] -band 0x80) -ne 0) {
+        $body = [byte[]](@([byte]0) + $body)
+    }
+
+    return , (New-DerTlv -Tag 0x02 -Content $body)
+}
+
+function ConvertTo-Pkcs1Pem {
+    <#
+        把 RSA 私钥序列化成 PKCS#1 的 "RSA PRIVATE KEY" PEM。
+
+        为什么不直接用现成 API：Windows PowerShell 5.1 跑在 .NET Framework 上，
+        RSACng / RSACryptoServiceProvider 都没有 ExportPkcs8PrivateKeyPem，
+        也没有 ExportRSAPrivateKey；ImportPkcs8PrivateKey 同样没有。
+        而 cmd.exe 选中 node 走的是系统默认的 powershell 还是 pwsh 由用户环境决定，
+        两条路都必须能出可用的私钥，所以这里自己拼 DER。
+
+        生成的 PEM 用 node crypto.createPrivateKey 与 openssl 双向验证过。
+
+        关键点：RSAParameters 的各字段**本身就是大端序**（实测 P*Q 与
+        Modulus 按大端直接相乘相等），所以这里直接当大端用，绝不能再翻转。
+        早先版本多做了一次 ConvertTo-BigEndianBytes，结果写出的私钥虽然
+        能被 node 解析，模数却和证书对不上，dsh 启动时报
+        "certificate and key pair: key values mismatch"。
+    #>
+    param([Parameter(Mandatory)][System.Security.Cryptography.RSAParameters]$Parameters)
+
+    # PKCS#1 RSAPrivateKey ::= SEQUENCE { version, n, e, d, p, q, dp, dq, qi }
+    $fields = @(
+        (New-DerInteger -Value ([byte[]]@(0))),
+        (New-DerInteger -Value $Parameters.Modulus),
+        (New-DerInteger -Value $Parameters.Exponent),
+        (New-DerInteger -Value $Parameters.D),
+        (New-DerInteger -Value $Parameters.P),
+        (New-DerInteger -Value $Parameters.Q),
+        (New-DerInteger -Value $Parameters.DP),
+        (New-DerInteger -Value $Parameters.DQ),
+        (New-DerInteger -Value $Parameters.InverseQ)
+    )
+
+    $total = ($fields | ForEach-Object { $_.Length } | Measure-Object -Sum).Sum
+    $seq = New-Object byte[] $total
+    $offset = 0
+    foreach ($f in $fields) {
+        [Array]::Copy($f, 0, $seq, $offset, $f.Length)
+        $offset += $f.Length
+    }
+
+    $der = New-DerTlv -Tag 0x30 -Content $seq
+    $base64 = [Convert]::ToBase64String($der)
+
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append("-----BEGIN RSA PRIVATE KEY-----`n")
+    for ($i = 0; $i -lt $base64.Length; $i += 64) {
+        $n = [Math]::Min(64, $base64.Length - $i)
+        [void]$sb.Append($base64.Substring($i, $n)).Append("`n")
+    }
+    [void]$sb.Append("-----END RSA PRIVATE KEY-----`n")
+    return $sb.ToString()
+}
+
+function ConvertTo-Pem {
+    <#
+        Base64 -> PEM。$Label 例如 'CERTIFICATE' / 'PRIVATE KEY'。
+        用 LF 换行：node 的 PEM 解析两种都吃，但 LF 不会在跨工具复制时
+        被当成 CRLF 双重转义。
+    #>
+    param(
+        [Parameter(Mandatory)][byte[]]$Bytes,
+        [Parameter(Mandatory)][string]$Label
+    )
+
+    $base64 = [Convert]::ToBase64String($Bytes)
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append("-----BEGIN $Label-----`n")
+    for ($i = 0; $i -lt $base64.Length; $i += 64) {
+        $n = [Math]::Min(64, $base64.Length - $i)
+        [void]$sb.Append($base64.Substring($i, $n)).Append("`n")
+    }
+    [void]$sb.Append("-----END $Label-----`n")
+    return $sb.ToString()
+}
+
+function Protect-DshTlsFile {
+    <#
+        把私钥文件的 ACL 收窄到"当前用户 + SYSTEM"。
+
+        默认继承的 ACL 通常还带着 Users/Everyone 的可读权限，局域网里
+        别的账户（或共享目录里的其他机器）能直接拷走私钥，等同于把
+        这张 CA 的签发权交出去。这里显式断开继承，只留必要的主体。
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+
+    try {
+        $acl = Get-Acl -Path $Path
+        $acl.SetAccessRuleProtection($true, $false)
+
+        foreach ($rule in @($acl.Access)) {
+            $acl.RemoveAccessRule($rule) | Out-Null
+        }
+
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        foreach ($who in @($me, 'NT AUTHORITY\SYSTEM')) {
+            $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+                        $who, 'FullControl', 'Allow'))) | Out-Null
+        }
+
+        Set-Acl -Path $Path -AclObject $acl
+    }
+    catch {
+        # 受限环境（或非 NTFS）下改不动 ACL 不算致命：证书照样能用。
+        # 但不能静默——私钥留在宽权限下是要说清楚的。
+        Write-Warn2 "没能收窄 $([System.IO.Path]::GetFileName($Path)) 的访问权限：$($_.Exception.Message)"
+    }
+}
+
+function Write-DshTlsFile {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Content,
+        [switch]$Secret
+    )
+
+    # UTF8 无 BOM：带 BOM 的 PEM 会让 node 当成非法内容。
+    [System.IO.File]::WriteAllText($Path, $Content, (New-Object System.Text.UTF8Encoding($false)))
+    if ($Secret) { Protect-DshTlsFile -Path $Path }
+}
+
+function Get-LocalHostNames {
+    <#
+        证书 SAN 里的 DNS 名字。
+        只放本机名和 localhost：泛化的 "*.lan" 之类既不被浏览器认可，
+        也会让证书看起来比实际需要的更宽。
+    #>
+    $names = @('localhost')
+    try {
+        $hostName = [System.Net.Dns]::GetHostName()
+        if ($hostName) { $names += $hostName }
+    }
+    catch { }
+    try {
+        $fqdn = [System.Net.Dns]::GetHostEntry([System.Net.Dns]::GetHostName()).HostName
+        if ($fqdn) { $names += $fqdn }
+    }
+    catch { }
+
+    return @($names | Where-Object { $_ } | Select-Object -Unique)
+}
+
+function New-DshLocalCa {
+    <#
+        新建本地 CA。只在没有可用 CA 时调用一次。
+
+        用 CertificateRequest 而不是 New-SelfSignedCertificate：
+        后者虽好写，但它的 -TextExtension 语法不接受 IP 类型的 SAN
+        （实测报 "IP=127.0.0.1: 参数错误 0x80070057"），而 IP 正是这里
+        最需要的扩展项。CertificateRequest + SubjectAlternativeNameBuilder
+        在 PS 5.1 与 7 上都可用（.NET Framework 4.7.2+ 起）。
+    #>
+    $paths = Get-DshTlsPaths
+
+    $rsa = [System.Security.Cryptography.RSA]::Create(3072)
+    try {
+        $req = New-Object System.Security.Cryptography.X509Certificates.CertificateRequest(
+            'CN=DSH Launcher Local CA, O=DSH Launcher',
+            $rsa,
+            [System.Security.Cryptography.HashAlgorithmName]::SHA256,
+            [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+
+        # 基本约束：CA=TRUE 且 pathlen=1（允许它签叶子，不允许再签下级 CA）。
+        $req.CertificateExtensions.Add(
+            (New-Object System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension($true, $true, 1, $true)))
+
+        # 用途：签证书 + 签 CRL。
+        # 枚举之间用 -bor 在 PowerShell 里会去找 op_BitwiseOr 而失败，
+        # 所以先转整数按位或、再转回枚举。
+        $caUsage = [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags](
+            [int][System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::KeyCertSign -bor
+            [int][System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::CrlSign -bor
+            [int][System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::DigitalSignature)
+        $req.CertificateExtensions.Add(
+            (New-Object System.Security.Cryptography.X509Certificates.X509KeyUsageExtension($caUsage, $true)))
+
+        # 主题唯一标识：没有它，Windows 在同一主题有多张 CA 时可能选错。
+        $req.CertificateExtensions.Add(
+            (New-Object System.Security.Cryptography.X509Certificates.X509SubjectKeyIdentifierExtension($req.PublicKey, $false)))
+
+        $cert = $req.CreateSelfSigned(
+            [DateTimeOffset]::Now.AddDays(-1),
+            [DateTimeOffset]::Now.AddYears(10))
+
+        # CA 私钥要能长期复用，所以落盘保存。
+        # 一律写 PKCS#1：ConvertFrom-PemPrivateKey 只实现这一条解析路径，
+        # 两个 PowerShell 版本写出的文件格式因此完全一致。
+        $keyPem = ConvertTo-Pkcs1Pem -Parameters $rsa.ExportParameters($true)
+
+        Write-DshTlsFile -Path $paths.CaCrt -Content (ConvertTo-Pem -Bytes $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert) -Label 'CERTIFICATE')
+        Write-DshTlsFile -Path $paths.CaKey -Content $keyPem -Secret
+
+        return $cert
+    }
+    finally {
+        $rsa.Dispose()
+    }
+}
+
+function Get-DshLocalCa {
+    <#
+        读取已存在的本地 CA（公钥 + 私钥）。
+
+        三者缺一就不能用来签叶子：证书不见了、私钥不见了、或者两者不配对
+        （用户手工拷过文件）都会让签出来的链无法验证。任一情况返回 $null，
+        交给调用方重新生成。
+    #>
+    $paths = Get-DshTlsPaths
+    if (-not (Test-Path $paths.CaCrt)) { return $null }
+    if (-not (Test-Path $paths.CaKey)) { return $null }
+
+    try {
+        $pem = [System.IO.File]::ReadAllText($paths.CaCrt)
+        $cert = ConvertFrom-PemCertificate -Pem $pem
+        if (-not $cert) { return $null }
+
+        $keyPem = [System.IO.File]::ReadAllText($paths.CaKey)
+        $rsa = ConvertFrom-PemPrivateKey -Pem $keyPem
+        if (-not $rsa) { return $null }
+
+        # X509Certificate2.CopyWithPrivateKey(RSA) 是扩展方法，PowerShell 不会
+        # 自动把它当实例方法解析，必须直接调静态类。
+        $withKey = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::CopyWithPrivateKey($cert, $rsa)
+        return $withKey
+    }
+    catch { return $null }
+    finally {
+        if ($rsa) { $rsa.Dispose() }
+    }
+}
+
+function ConvertFrom-PemCertificate {
+    <#
+        取 PEM 里第一张证书。5.1 上 X509Certificate2 没有 ImportFromPem，
+        统一走 CreateFromCertPem 的等价路径：剥掉头尾再 FromBase64String。
+    #>
+    param([Parameter(Mandatory)][string]$Pem)
+
+    $m = [regex]::Match($Pem, '(?s)-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----')
+    if (-not $m.Success) { return $null }
+    $b64 = ($m.Groups[1].Value -replace '\s', '')
+    $der = [Convert]::FromBase64String($b64)
+    return (New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(, $der))
+}
+
+function ConvertFrom-PemPrivateKey {
+    <#
+        读 RSA 私钥。
+
+        不用 ImportRSAPrivateKey / ImportPkcs8PrivateKey：这两个 API 是
+        .NET Core 3.0 才有的，Windows PowerShell 5.1 跑在 .NET Framework 上
+        根本没有这两个方法（实测 MethodNotFound）。而 cmd 决定用 pwsh 还是
+        powershell 取决于用户机器，两条路都要能读。
+
+        所以这里自己解析 DER。格式是固定的——本脚本写出去的一律是 PKCS#1，
+        在 5.1 和 7 上都是同一个格式，这里也就只需要一条解析路径：
+
+          RSAPrivateKey ::= SEQUENCE {
+              version(0), n, e, d, p, q, dp, dq, qi   -- 9 个 INTEGER
+          }
+
+        解析结果交给 ImportParameters，这个 API 两个框架都有。
+    #>
+    param([Parameter(Mandatory)][string]$Pem)
+
+    if ($Pem -notmatch '-----BEGIN RSA PRIVATE KEY-----') { return $null }
+
+    $m = [regex]::Match($Pem, '(?s)-----BEGIN RSA PRIVATE KEY-----(.*?)-----END RSA PRIVATE KEY-----')
+    if (-not $m.Success) { return $null }
+
+    $der = [Convert]::FromBase64String(($m.Groups[1].Value -replace '\s', ''))
+
+    # --- 最小 DER 读取器 -------------------------------------------------
+    try {
+        # 一次读一个 TLV，游标按引用推进。
+        $nextTlv = {
+            param([byte[]]$buf, [ref]$p, [byte]$tag)
+            if ($p.Value -ge $buf.Length) { throw 'DER 截断：读取标签时越界' }
+            if ($buf[$p.Value] -ne $tag) {
+                throw ("DER 标签不符：期望 0x{0:X2}，实际 0x{1:X2}" -f $tag, $buf[$p.Value])
+            }
+            $p.Value++
+            if ($p.Value -ge $buf.Length) { throw 'DER 截断：读取长度时越界' }
+
+            $len = [int]$buf[$p.Value]; $p.Value++
+            if (($len -band 0x80) -ne 0) {
+                $n = $len -band 0x7F
+                if ($n -le 0 -or $n -gt 4) { throw 'DER 长度字段不受支持' }
+                $len = 0
+                for ($i = 0; $i -lt $n; $i++) {
+                    $len = ($len * 256) + [int]$buf[$p.Value]
+                    $p.Value++
+                }
+            }
+            if ($p.Value + $len -gt $buf.Length) { throw 'DER 截断：内容越界' }
+
+            $b = New-Object byte[] $len
+            [Array]::Copy($buf, $p.Value, $b, 0, $len)
+            $p.Value += $len
+            return , $b
+        }
+
+        # INTEGER 在 DER 里是大端、可带前导 0。
+        # 去掉前导 0 后直接交给 RSAParameters：它的字段本身就是大端序
+        # （见 ConvertTo-Pkcs1Pem 的说明），因此这里不做任何字节翻转。
+        $asUIntBE = {
+            param([byte[]]$body)
+            $i = 0
+            while ($i -lt ($body.Length - 1) -and $body[$i] -eq 0) { $i++ }
+            $v = New-Object byte[] ($body.Length - $i)
+            [Array]::Copy($body, $i, $v, 0, $v.Length)
+            return , $v
+        }
+
+        # 外层 SEQUENCE：先把整个序列体取出来，再在里面按字段顺序读。
+        $outerPos = 0
+        $seq = & $nextTlv $der ([ref]$outerPos) ([byte]0x30)
+
+        $p = 0
+        $null = & $nextTlv $seq ([ref]$p) ([byte]0x02)   # version，固定 0
+        $n = & $asUIntBE (& $nextTlv $seq ([ref]$p) ([byte]0x02))
+        $e = & $asUIntBE (& $nextTlv $seq ([ref]$p) ([byte]0x02))
+        $d = & $asUIntBE (& $nextTlv $seq ([ref]$p) ([byte]0x02))
+        $pr = & $asUIntBE (& $nextTlv $seq ([ref]$p) ([byte]0x02))
+        $qr = & $asUIntBE (& $nextTlv $seq ([ref]$p) ([byte]0x02))
+        $dp = & $asUIntBE (& $nextTlv $seq ([ref]$p) ([byte]0x02))
+        $dq = & $asUIntBE (& $nextTlv $seq ([ref]$p) ([byte]0x02))
+        $qi = & $asUIntBE (& $nextTlv $seq ([ref]$p) ([byte]0x02))
+
+        $params = New-Object System.Security.Cryptography.RSAParameters
+        $params.Modulus = $n
+        $params.Exponent = $e
+        $params.D = $d
+        $params.P = $pr
+        $params.Q = $qr
+        $params.DP = $dp
+        $params.DQ = $dq
+        $params.InverseQ = $qi
+
+        $rsa = [System.Security.Cryptography.RSA]::Create()
+        $rsa.ImportParameters($params)
+        return $rsa
+    }
+    catch {
+        Write-Verbose "私钥解析失败: $($_.Exception.Message)"
+        return $null
+    }
+}
+
+function New-DshServerCertificate {
+    <#
+        按当前要用的地址签一张服务器证书。
+
+        $Hosts 里的 IP 与 DNS 全进 SAN——浏览器只看 SAN，CN 早已被忽略。
+        只要有一个被访问的地址不在 SAN 里，那个地址就会报"证书无效"，
+        所以调用方要把"这次会绑的 IP + localhost + 主机名"都传进来。
+    #>
+    param(
+        [Parameter(Mandatory)][System.Security.Cryptography.X509Certificates.X509Certificate2]$Ca,
+        [Parameter(Mandatory)][string[]]$Hosts,
+        [int]$ValidDays = 397
+    )
+
+    $ips = @()
+    $dnsNames = @()
+    foreach ($h in $Hosts) {
+        $trimmed = ($h -replace '^\s+|\s+$', '')
+        if (-not $trimmed) { continue }
+        $parsed = $null
+        if ([System.Net.IPAddress]::TryParse($trimmed, [ref]$parsed)) {
+            $ips += $parsed
+        }
+        else {
+            $dnsNames += $trimmed
+        }
+    }
+
+    $ips = @($ips | Select-Object -Unique)
+    $dnsNames = @($dnsNames | Select-Object -Unique)
+
+    $cn = if ($dnsNames.Count -gt 0) { $dnsNames[0] } elseif ($ips.Count -gt 0) { $ips[0].ToString() } else { 'localhost' }
+
+    $rsa = [System.Security.Cryptography.RSA]::Create(2048)
+    try {
+        $req = New-Object System.Security.Cryptography.X509Certificates.CertificateRequest(
+            "CN=$cn, O=DSH Launcher",
+            $rsa,
+            [System.Security.Cryptography.HashAlgorithmName]::SHA256,
+            [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+
+        $san = New-Object System.Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder
+        foreach ($d in $dnsNames) { $san.AddDnsName($d) }
+        foreach ($ip in $ips) { $san.AddIpAddress($ip) }
+        $req.CertificateExtensions.Add($san.Build())
+
+        $req.CertificateExtensions.Add(
+            (New-Object System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension($false, $false, 0, $true)))
+
+        $leafUsage = [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags](
+            [int][System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::DigitalSignature -bor
+            [int][System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::KeyEncipherment)
+        $req.CertificateExtensions.Add(
+            (New-Object System.Security.Cryptography.X509Certificates.X509KeyUsageExtension($leafUsage, $true)))
+
+        # 服务器只用于 TLS 服务端认证。
+        $ekuCol = New-Object System.Security.Cryptography.OidCollection
+        [void]$ekuCol.Add((New-Object System.Security.Cryptography.Oid('1.3.6.1.5.5.7.3.1')))
+        $req.CertificateExtensions.Add(
+            (New-Object System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension($ekuCol, $false)))
+
+        $req.CertificateExtensions.Add(
+            (New-Object System.Security.Cryptography.X509Certificates.X509SubjectKeyIdentifierExtension($req.PublicKey, $false)))
+
+        # 用 CA 签：需要 CA 的私钥参与签名。
+        $serial = New-Object byte[] 8
+        $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $rng.GetBytes($serial) } finally { $rng.Dispose() }
+        $serial[0] = ($serial[0] -band 0x7F)   # 保证是正数，避免被读成负序列号
+
+        $notBefore = [DateTimeOffset]::Now.AddDays(-1)
+        $notAfter = [DateTimeOffset]::Now.AddDays($ValidDays)
+        $leaf = $req.Create($Ca, $notBefore, $notAfter, $serial)
+
+        # 链 = 叶子 + CA。node 拿 --tls-cert 时按这个顺序发给客户端。
+        $caDer = $Ca.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)
+        $leafDer = $leaf.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)
+        $chainPem = (ConvertTo-Pem -Bytes $leafDer -Label 'CERTIFICATE') +
+                    (ConvertTo-Pem -Bytes $caDer -Label 'CERTIFICATE')
+
+        # 同上：统一 PKCS#1（Modulus 等已是大端，直接写入）。
+        $keyPem = ConvertTo-Pkcs1Pem -Parameters $rsa.ExportParameters($true)
+
+        return [pscustomobject]@{
+            ChainPem  = $chainPem
+            KeyPem    = $keyPem
+            Thumbprint = $leaf.Thumbprint
+            NotAfter  = $notAfter.LocalDateTime
+            DnsNames  = $dnsNames
+            IpAddresses = @($ips | ForEach-Object { $_.ToString() })
+            Subject   = $leaf.Subject
+        }
+    }
+    finally {
+        $rsa.Dispose()
+    }
+}
+
+function Test-DshCaTrusted {
+    <#
+        本地 CA 是否已经装进"当前用户"的受信任根。
+
+        只看 CurrentUser\Root：装到这里不需要管理员权限，而且只影响
+        当前 Windows 账户。装到 LocalMachine 要 UAC 提权，与本启动器
+        "双击就能跑"的前提冲突，所以不做。
+    #>
+    param([Parameter(Mandatory)][System.Security.Cryptography.X509Certificates.X509Certificate2]$Ca)
+
+    try {
+        $store = New-Object System.Security.Cryptography.X509Certificates.X509Store(
+            'Root', [System.Security.Cryptography.X509Certificates.StoreLocation]::CurrentUser)
+        $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly)
+        try {
+            foreach ($c in @($store.Certificates)) {
+                if ($c.Thumbprint -eq $Ca.Thumbprint) { return $true }
+            }
+            return $false
+        }
+        finally { $store.Close() }
+    }
+    catch { return $false }
+}
+
+function Install-DshCaTrust {
+    <#
+        把本地 CA 装进当前用户的受信任根存储。
+
+        这一步是让 Chrome 不报警的前提：Chrome 在 Windows 上直接用系统的
+        证书库，不认自签证书本身，只认"这条链能不能追到一个受信任的根"。
+        装好之后，由它签发的服务器证书就是有效证书，页面进入安全上下文，
+        navigator.mediaDevices 才会存在。
+
+        幂等：已经在库里就直接返回，不重复写。
+    #>
+    param(
+        [Parameter(Mandatory)][System.Security.Cryptography.X509Certificates.X509Certificate2]$Ca,
+        [switch]$Force
+    )
+
+    if (-not $Force -and (Test-DshCaTrusted -Ca $Ca)) {
+        return [pscustomobject]@{ Installed = $true; AlreadyPresent = $true }
+    }
+
+    # 装进根存储只需要公钥：X509Store 存的是证书本身，私钥不会跟着进去。
+    $store = New-Object System.Security.Cryptography.X509Certificates.X509Store(
+        'Root', [System.Security.Cryptography.X509Certificates.StoreLocation]::CurrentUser)
+    $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+    try {
+        $store.Add($Ca)
+    }
+    finally {
+        $store.Close()
+    }
+
+    return [pscustomobject]@{ Installed = (Test-DshCaTrusted -Ca $Ca); AlreadyPresent = $false }
+}
+
+function Remove-DshCaTrust {
+    <#
+        从当前用户的受信任根里移除本地 CA。
+        用户决定不再用 HTTPS、或想换一张 CA 时用。
+    #>
+    param([Parameter(Mandatory)][System.Security.Cryptography.X509Certificates.X509Certificate2]$Ca)
+
+    $store = New-Object System.Security.Cryptography.X509Certificates.X509Store(
+        'Root', [System.Security.Cryptography.X509Certificates.StoreLocation]::CurrentUser)
+    $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+    try {
+        $removed = $false
+        foreach ($c in @($store.Certificates)) {
+            if ($c.Thumbprint -eq $Ca.Thumbprint) {
+                $store.Remove($c)
+                $removed = $true
+            }
+        }
+        return $removed
+    }
+    finally { $store.Close() }
+}
+
+function Get-DshTlsState {
+    <#
+        读 tls/dsh-tls.json：记录上次签发的服务器证书覆盖了哪些地址、
+        以及它的指纹。用来判断"这次要用的地址是否已被现有证书覆盖"，
+        覆盖就复用，不覆盖才重签。
+    #>
+    $paths = Get-DshTlsPaths
+    if (-not (Test-Path $paths.StateFile)) { return $null }
+    try {
+        return ((Get-Content $paths.StateFile -Raw -Encoding UTF8) | ConvertFrom-Json)
+    }
+    catch { return $null }
+}
+
+function Save-DshTlsState {
+    param(
+        [Parameter(Mandatory)][string[]]$Hosts,
+        [Parameter(Mandatory)][string]$Thumbprint,
+        [Parameter(Mandatory)][string]$NotAfter
+    )
+
+    $paths = Get-DshTlsPaths
+    $payload = [ordered]@{
+        hosts      = @($Hosts)
+        thumbprint = $Thumbprint
+        notAfter   = $NotAfter
+        updatedAt  = (Get-Date).ToString('o')
+    }
+    $json = ($payload | ConvertTo-Json -Depth 4)
+    [System.IO.File]::WriteAllText($paths.StateFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Get-DshTlsCoverage {
+    <#
+        现有服务器证书是否已经覆盖本次要用的所有地址，且还没过期。
+
+        返回 $true 表示可以直接用磁盘上那对 crt/key，不必重签。
+        任何一项不满足（文件缺、临近过期、地址没覆盖）都返回 $false，
+        由调用方重签——重签不改变 CA，浏览器不用重新信任。
+    #>
+    param([Parameter(Mandatory)][string[]]$Hosts)
+
+    $paths = Get-DshTlsPaths
+    if (-not (Test-Path $paths.ServerCrt)) { return $false }
+    if (-not (Test-Path $paths.ServerKey)) { return $false }
+
+    try {
+        $pem = [System.IO.File]::ReadAllText($paths.ServerCrt)
+        $leaf = ConvertFrom-PemCertificate -Pem $pem
+        if (-not $leaf) { return $false }
+
+        # 提前 3 天就算过期，避免刚好卡在过期边缘启动。
+        if ($leaf.NotAfter -lt (Get-Date).AddDays(3)) { return $false }
+
+        $state = Get-DshTlsState
+        if (-not $state) { return $false }
+        if (-not (Test-HasProperty $state 'hosts')) { return $false }
+
+        $have = @($state.hosts | ForEach-Object { [string]$_ })
+        foreach ($h in $Hosts) {
+            if (-not ($have -contains $h)) { return $false }
+        }
+
+        return $true
+    }
+    catch { return $false }
+}
+
+function Initialize-DshTls {
+    <#
+        准备 HTTPS 所需的证书，返回 dsh --tls-cert / --tls-key 的两个路径。
+
+        流程：
+          1. 没有 CA 就生成一张（10 年），并装进当前用户信任根
+          2. 现有服务器证书覆盖了本次地址就复用，否则按当前地址重签
+          3. 返回 ServerCrt / ServerKey 两个路径
+
+        -Hosts 必须包含"这次真正会被访问的地址"：
+        绑定的局域网 IP、127.0.0.1、localhost、机器名。
+        少一个，那个地址访问时就会报证书无效。
+
+        任何一步失败都抛异常，由调用方决定退回 HTTP——不能假装成功了。
+    #>
+    param(
+        [Parameter(Mandatory)][string[]]$Hosts,
+        [switch]$TrustCa,
+        [switch]$Force
+    )
+
+    New-Item -ItemType Directory -Force -Path (Get-DshTlsDir) | Out-Null
+
+    $paths = Get-DshTlsPaths
+
+    # ----- CA -------------------------------------------------------------
+    $ca = Get-DshLocalCa
+    if (-not $ca) {
+        Write-Note '正在生成本地证书颁发机构（CA）…'
+        $ca = New-DshLocalCa
+        Write-Ok '已生成本地 CA（10 年有效）'
+    }
+
+    # ----- 信任 -----------------------------------------------------------
+    if ($TrustCa) {
+        if (Test-DshCaTrusted -Ca $ca) {
+            Write-Ok '本地 CA 已在受信任根中'
+        }
+        else {
+            Write-Note '正在把本地 CA 加入当前用户的受信任根…'
+            $trustResult = Install-DshCaTrust -Ca $ca -Force:$Force
+            if ($trustResult.Installed) {
+                Write-Ok '本地 CA 已受信任（Chrome 会认可由此签发的证书）'
+            }
+            else {
+                Write-Warn2 '本地 CA 未能加入受信任根，浏览器仍会提示证书无效'
+            }
+        }
+    }
+
+    # ----- 服务器证书 -----------------------------------------------------
+    $hosts = @($Hosts | Where-Object { $_ } | Select-Object -Unique)
+
+    if (-not $Force -and (Get-DshTlsCoverage -Hosts $hosts)) {
+        $state = Get-DshTlsState
+        Write-Ok "沿用现有服务器证书（覆盖 $(@($state.hosts).Count) 个地址）"
+    }
+    else {
+        Write-Note '正在按当前地址签发服务器证书…'
+        $srv = New-DshServerCertificate -Ca $ca -Hosts $hosts
+        Write-DshTlsFile -Path $paths.ServerCrt -Content $srv.ChainPem
+        Write-DshTlsFile -Path $paths.ServerKey -Content $srv.KeyPem -Secret
+        Save-DshTlsState -Hosts $hosts -Thumbprint $srv.Thumbprint -NotAfter $srv.NotAfter.ToString('o')
+        Write-Ok "已签发服务器证书（有效期至 $($srv.NotAfter.ToString('yyyy-MM-dd'))）"
+        Write-Note "证书覆盖: $((@($srv.DnsNames) + @($srv.IpAddresses)) -join ', ')"
+    }
+
+    return [pscustomobject]@{
+        CertPath     = $paths.ServerCrt
+        KeyPath      = $paths.ServerKey
+        CaPath       = $paths.CaCrt
+        CaSubject    = $ca.Subject
+        CaThumbprint = $ca.Thumbprint
+        Trusted      = (Test-DshCaTrusted -Ca $ca)
+    }
+}
+
+function Get-DshTlsMenuStatus {
+    <#
+        菜单顶部的一行 HTTPS 状态。没生成过任何证书时返回 $null（不占行）。
+
+        之所以要单独一行而不是塞进"服务"那行：录音能不能用完全取决于
+        这张 CA 有没有被信任，而"服务在跑"和"能录音"是两件事。
+    #>
+    $ca = Get-DshLocalCa
+    if (-not $ca) {
+        $state = Get-DshState
+        if ($state -and (Test-HasProperty $state 'tlsEnabled') -and -not [bool]$state.tlsEnabled) {
+            return [pscustomobject]@{ Text = '已关闭（HTTP）'; Color = 'DarkGray' }
+        }
+        return [pscustomobject]@{ Text = '未准备（下次启动会生成证书）'; Color = 'DarkGray' }
+    }
+
+    if (Test-DshCaTrusted -Ca $ca) {
+        return [pscustomobject]@{ Text = '已启用，证书受信任'; Color = 'Green' }
+    }
+
+    return [pscustomobject]@{ Text = '已启用，但证书未受信任（按 H 安装）'; Color = 'Yellow' }
+}
+
+function Invoke-TlsMenu {
+    <#
+        [H] HTTPS 证书管理。菜单里只放这一个键，但它承载三件事：
+        查看现状、把 CA 装进信任根、重建证书。这三件事都是"证书出问题"
+        时的下一步，放在一起比拆成三个键更符合实际使用。
+    #>
+    $ca = Get-DshLocalCa
+    $paths = Get-DshTlsPaths
+    $state = Get-DshTlsState
+
+    Write-Host '  HTTPS 证书' -ForegroundColor Cyan
+    Write-Host ''
+
+    if (-not $ca) {
+        Write-Note '尚未生成任何证书。启动一次 HTTPS 即可自动生成。'
+        Write-Host ''
+        return
+    }
+
+    Write-Note "CA: $($ca.Subject)"
+    Write-Note "指纹: $($ca.Thumbprint)"
+    Write-Note "到期: $($ca.NotAfter.ToString('yyyy-MM-dd'))"
+    Write-Note "文件: $($paths.CaCrt)"
+
+    $trusted = Test-DshCaTrusted -Ca $ca
+    if ($trusted) { Write-Ok '状态: 已受信任（浏览器会认可由此签发的 HTTPS 证书）' }
+    else { Write-Warn2 '状态: 未受信任（浏览器会拦截 HTTPS 地址，录音仍不可用）' }
+
+    if ($state -and (Test-HasProperty $state 'hosts')) {
+        Write-Note "覆盖地址: $((@($state.hosts)) -join ', ')"
+    }
+
+    Write-Host ''
+    Write-Host '    [1]  把 CA 加入当前用户的受信任根' -ForegroundColor White
+    Write-Host '    [2]  按当前网络地址重建服务器证书' -ForegroundColor White
+    Write-Host '    [3]  从受信任根移除本 CA' -ForegroundColor White
+    Write-Host '    [0]  返回' -ForegroundColor DarkGray
+    Write-Host ''
+    Write-Host '    注意：操作 1 和 3 会改动系统信任设置，Windows 会弹确认框' -ForegroundColor DarkGray
+    Write-Host ''
+
+    while ($true) {
+        $key = Read-MenuKey -Prompt '  请按键：'
+        Write-Host ''
+
+        switch ($key) {
+            '' { return }
+            '0' { return }
+            '1' {
+                # 装根证书一定会弹 Windows 的"安全警告"框：这是系统对
+                # "信任一个自建 CA"的强制确认，绕不过去，也必须让用户知情。
+                Write-Note 'Windows 即将弹出「安全警告」框…'
+                Write-Note '请在框里核对指纹是否与上面一致，然后点「是」。'
+                $r = Install-DshCaTrust -Ca $ca -Force
+                if ($r.Installed) { Write-Ok '已加入受信任根' }
+                else { Write-Warn2 '未能加入受信任根（可能没点「是」）' }
+                return
+            }
+            '2' {
+                $hosts = @('localhost', '127.0.0.1')
+                foreach ($a in @(Get-LanAddresses)) { $hosts += $a.IP }
+                $hosts += (Get-LocalHostNames)
+                $null = Initialize-DshTls -Hosts $hosts -TrustCa:(-not $trusted) -Force
+                Write-Ok '服务器证书已重建（CA 未变，浏览器不用重新信任）'
+                return
+            }
+            '3' {
+                Write-Note 'Windows 即将弹出确认框…'
+                Write-Note '点「是」后，浏览器就不再信任本 CA 签发的证书。'
+                if (Remove-DshCaTrust -Ca $ca) { Write-Ok '已从受信任根移除' }
+                else { Write-Note '受信任根里没有这个 CA' }
+                return
+            }
+            default { Write-Warn2 "无效选项：$key（可用 1-3，0 返回）" }
+        }
     }
 }
 

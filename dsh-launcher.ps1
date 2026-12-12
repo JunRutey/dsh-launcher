@@ -111,6 +111,13 @@ function Show-Menu {
     Write-Host "    服务  $serviceText" -ForegroundColor Gray
     Write-Host "    目录  $homeText" -ForegroundColor Gray
 
+    # HTTPS 状态放在菜单顶部：录音能不能用全看这一项，
+    # 而它又不像"有没有在跑"那样一目了然。
+    $tlsInfo = Get-DshTlsMenuStatus
+    if ($tlsInfo) {
+        Write-Host "    HTTPS $($tlsInfo.Text)" -ForegroundColor $tlsInfo.Color
+    }
+
     # 启动时检查到的更新提示。查一次就缓存，这里只读，不联网。
     foreach ($hint in (Get-UpdateHintLines)) {
         Write-Host "    更新  $hint" -ForegroundColor Yellow
@@ -134,6 +141,7 @@ function Show-Menu {
     Write-Host '    [R]  回退到上一个版本' -ForegroundColor White
     Write-Host '    [P]  停止 DSH（多个实例时可选择）' -ForegroundColor White
     Write-Host ''
+    Write-Host '    [H]  HTTPS 证书管理（查看 / 信任 / 重建）' -ForegroundColor White
     Write-Host '    [C]  更新启动器自身' -ForegroundColor DarkGray
     Write-Host '    [Q]  退出' -ForegroundColor DarkGray
     Write-Host ''
@@ -231,10 +239,11 @@ while ($true) {
         'U' { $null = Invoke-DshAction -Name 'update' }
         'R' { $null = Invoke-DshAction -Name 'rollback' }
         'P' { $null = Invoke-DshAction -Name 'stop' }
+        'H' { $null = Invoke-TlsMenu }
         'C' { $null = Invoke-LauncherUpdate }
         'Q' { }
         default {
-            Write-Warn2 "无效选项：$choice（可用 S / T / U / R / P / C / Q）"
+            Write-Warn2 "无效选项：$choice（可用 S / T / U / R / P / H / C / Q）"
             Start-Sleep -Milliseconds 700
             continue
         }
@@ -249,7 +258,7 @@ while ($true) {
     }
 
     # 执行完一屏操作后停一下，便于看清结果。
-    if ($choice -in @('S', 'L', 'T', 'U', 'R', 'P', 'C')) {
+    if ($choice -in @('S', 'L', 'T', 'U', 'R', 'P', 'H', 'C')) {
         Wait-AnyKey -Prompt '按任意键返回菜单…'
     }
 }

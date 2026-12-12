@@ -95,25 +95,58 @@ try {
             }
             catch { }
         }
-        Write-Note "地址 http://127.0.0.1:$($only.Port)（token 每次启动变化）"
+        Write-Note "地址 $($only.Scheme)://127.0.0.1:$($only.Port)（token 每次启动变化）"
 
         # 局域网模式启动的实例，登记表里记了绑定的网卡地址。
         $lan = ''
         if ($only.PSObject.Properties.Name -contains 'LanAddress') { $lan = [string]$only.LanAddress }
         if ($lan) {
-            Write-Note "局域网 http://$lan`:$($only.Port)（同一网络的设备可访问）"
+            Write-Note "局域网 $($only.Scheme)://$lan`:$($only.Port)（同一网络的设备可访问）"
         }
     }
     else {
         Write-Ok "运行中 $($instances.Count) 个实例"
         foreach ($inst in $instances) {
             $ports = ($inst.Ports | Sort-Object) -join ', '
-            Write-Note ("PID {0,-8} 端口 {1,-12} 内存 {2} MB" -f $inst.ProcessId, $ports, $inst.MemoryMb)
+            Write-Note ("PID {0,-8} 端口 {1,-12} {2} {3} MB" -f $inst.ProcessId, $ports, $inst.Scheme.ToUpper(), $inst.MemoryMb)
             $lan = ''
             if ($inst.PSObject.Properties.Name -contains 'LanAddress') { $lan = [string]$inst.LanAddress }
-            if ($lan) { Write-Note ("         局域网 http://{0}:{1}" -f $lan, $inst.Port) }
+            if ($lan) { Write-Note ("         局域网 {0}://{1}:{2}" -f $inst.Scheme, $lan, $inst.Port) }
         }
         Write-Note '停某一个用 [P]（菜单里会列出来选）'
+    }
+
+    # ----- HTTPS 证书 -----------------------------------------------------
+    # 录音能不能用取决于这张证书是否被信任，所以状态里必须能一眼看出
+    # "有没有装、装没装进信任根"，否则用户只会看到"服务在跑"却不知道为什么不能录音。
+    $tlsPaths = Get-DshTlsPaths
+    $tlsState = Get-DshTlsState
+    $ca = Get-DshLocalCa
+
+    if ($ca) {
+        Write-Step 'HTTPS 证书'
+        $trusted = Test-DshCaTrusted -Ca $ca
+        if ($trusted) { Write-Ok '本地 CA 已被信任（浏览器认可 HTTPS）' }
+        else { Write-Warn2 '本地 CA 未加入受信任根，浏览器会拦截 HTTPS 地址' }
+
+        if (Test-Path $tlsPaths.ServerCrt) {
+            try {
+                $leaf = ConvertFrom-PemCertificate -Pem ([System.IO.File]::ReadAllText($tlsPaths.ServerCrt))
+                if ($leaf) {
+                    Write-Note "服务器证书有效期至 $($leaf.NotAfter.ToString('yyyy-MM-dd'))"
+                }
+            }
+            catch { }
+        }
+
+        if ($tlsState -and (Test-HasProperty $tlsState 'hosts')) {
+            Write-Note "覆盖地址 $((@($tlsState.hosts)) -join ', ')"
+        }
+        Write-Note "CA 文件 $($tlsPaths.CaCrt)"
+    }
+    elseif ($tlsState) {
+        Write-Step 'HTTPS 证书'
+        Write-Warn2 '证书记录存在但文件缺失（下次以 HTTPS 启动会自动重建）'
     }
 
     # ----- 数据目录 -------------------------------------------------------
