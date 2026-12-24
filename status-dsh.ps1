@@ -53,6 +53,10 @@ try {
     if ($history.Count -gt 0) {
         Write-Note "可回退 $($history -join ', ')（菜单按 R）"
     }
+    $cachedRollback = Get-DshRollbackCacheVersion
+    if ($cachedRollback) {
+        Write-Note "本机保留上一版 $cachedRollback（直接切换；更早版本回退时从 npm 下载）"
+    }
 
     # ----- Node -----------------------------------------------------------
     try {
@@ -70,11 +74,12 @@ try {
     catch { Write-Warn2 $_.Exception.Message }
 
     # ----- 服务 -----------------------------------------------------------
-    # 多开之后这里要列出所有实例，而不只是看默认端口。
+    # 只查询当前启动器 runtime 启动的 DSH Web 服务；插件 sidecar 的端口
+    # 不计入。升级前旧版多开若还留着多个进程，也只把它们视为遗留服务。
     Write-Step '服务状态'
-    $instances = @(Get-DshInstances)
+    $services = @(Get-DshOwnedServices)
 
-    if ($instances.Count -eq 0) {
+    if ($services.Count -eq 0) {
         Write-Warn2 '未在运行'
 
         # 端口被别的程序占着时额外提示一句，方便排查。
@@ -83,10 +88,12 @@ try {
             Write-Note "端口 $Port 被 $($owner.Name) (PID $($owner.ProcessId)) 占用"
         }
     }
-    elseif ($instances.Count -eq 1) {
-        $only = $instances[0]
-        $ports = ($only.Ports | Sort-Object) -join ', '
-        Write-Ok "运行中，PID $($only.ProcessId)，端口 $ports"
+    else {
+        $only = $services[0]
+        if ($services.Count -gt 1) {
+            Write-Warn2 "检测到 $($services.Count) 个旧版多开遗留的服务，以下显示端口最小者；运行 stop-dsh.ps1 可全部停止"
+        }
+        Write-Ok "运行中，PID $($only.ProcessId)，端口 $($only.Port)"
         if ($only.MemoryMb -gt 0) { Write-Note "内存占用约 $($only.MemoryMb) MB" }
         if ($only.StartTime) {
             try {
@@ -97,23 +104,11 @@ try {
         }
         Write-Note "地址 $($only.Scheme)://127.0.0.1:$($only.Port)（token 每次启动变化）"
 
-        # 局域网模式启动的实例，登记表里记了绑定的网卡地址。
-        $lan = ''
-        if ($only.PSObject.Properties.Name -contains 'LanAddress') { $lan = [string]$only.LanAddress }
+        # 绑定地址取自实际启动参数 --host，不再依赖实例登记表。
+        $lan = [string]$only.LanAddress
         if ($lan) {
             Write-Note "局域网 $($only.Scheme)://$lan`:$($only.Port)（同一网络的设备可访问）"
         }
-    }
-    else {
-        Write-Ok "运行中 $($instances.Count) 个实例"
-        foreach ($inst in $instances) {
-            $ports = ($inst.Ports | Sort-Object) -join ', '
-            Write-Note ("PID {0,-8} 端口 {1,-12} {2} {3} MB" -f $inst.ProcessId, $ports, $inst.Scheme.ToUpper(), $inst.MemoryMb)
-            $lan = ''
-            if ($inst.PSObject.Properties.Name -contains 'LanAddress') { $lan = [string]$inst.LanAddress }
-            if ($lan) { Write-Note ("         局域网 {0}://{1}:{2}" -f $inst.Scheme, $lan, $inst.Port) }
-        }
-        Write-Note '停某一个用 [P]（菜单里会列出来选）'
     }
 
     # ----- HTTPS 证书 -----------------------------------------------------

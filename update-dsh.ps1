@@ -34,6 +34,7 @@
     回退模式：不从 npm 找新版本，而是列出本机以前用过、被换下来的版本
     （记录在 state.json 的 history 里），用单键选一个装回去。
     配合 -Yes 时直接回退到最近一个版本。
+    紧邻当前版本的上一版保留在本机，选中后直接切换；更早的版本从 npm 下载。
 
 .PARAMETER Version
     直接指定要装的版本号，跳过一切选择。回退和"装某个特定旧版本"都用它。
@@ -95,9 +96,9 @@ try {
 
     # ----- 目标版本 -------------------------------------------------------
     #
-    # 三条路，只有第一条要联网：
-    #   -Rollback    从 state.json 的历史里挑（回退）
-    #   -Version x   直接指名要哪一个（装某个特定旧版本）
+    # 三条路，默认查新版必须联网；回退和指定版本若命中本机上一版可直接切换：
+    #   -Rollback    从 state.json 的历史里挑（上一版本机切换，更早的走 npm）
+    #   -Version x   直接指名要哪一个（命中本机上一版也可离线切换）
     #   默认         问 npm 要最新版，再让用户从新版本列表里挑
     $targetVersion = ''
     $channelUsed = $Channel
@@ -240,47 +241,54 @@ try {
     }
 
     # ----- 停服务 ---------------------------------------------------------
-    # 只停**本目录**的实例。
-    #
-    # 多开时可能同时跑着好几个，它们各自有独立的 runtime。更新只动当前目录的
-    # runtime，把别人的实例一起停掉属于误伤——用户只是更新 A 目录，
-    # B 目录正在用的服务不该被打断。
-    #
-    # 归属判断：实例登记表里记了它从哪个目录启动（Home）。
-    $allInstances = @(Get-DshInstances)
-    $mine = @($allInstances | Where-Object {
-        -not $_.Home -or (Test-SamePath $_.Home $script:DshLauncher.Home)
-    })
-    $others = @($allInstances | Where-Object {
-        $_.Home -and -not (Test-SamePath $_.Home $script:DshLauncher.Home)
-    })
-
-    if ($others.Count -gt 0) {
-        Write-Note "另有 $($others.Count) 个实例属于其他目录，本次不动它们"
-    }
-
-    if ($mine.Count -gt 0) {
-        Write-Step "停止本目录运行的 $($mine.Count) 个实例"
-        foreach ($inst in $mine) {
+    # 只停当前启动器 runtime 启动的 DSH Web 服务；其他目录或程序的进程绝不碰。
+    $services = @(Get-DshOwnedServices)
+    if ($services.Count -gt 0) {
+        if ($services.Count -eq 1) {
+            Write-Step "停止当前启动器的 DSH 服务 (PID $($services[0].ProcessId))"
+        }
+        else {
+            Write-Step "停止旧版多开遗留的 $($services.Count) 个服务"
+        }
+        $stopFailed = 0
+        foreach ($service in $services) {
             try {
-                $null = Stop-DshProcess -ProcessId $inst.ProcessId
-                Write-Ok "已停止 PID $($inst.ProcessId)"
+                $null = Stop-DshProcess -ProcessId $service.ProcessId
+                Write-Ok "已停止 PID $($service.ProcessId)"
                 $stoppedForUpdate = $true
             }
             catch {
-                Write-Warn2 "停止 PID $($inst.ProcessId) 失败：$($_.Exception.Message)"
+                $stopFailed++
+                Write-Warn2 "停止 PID $($service.ProcessId) 失败：$($_.Exception.Message)"
             }
+        }
+        if ($stopFailed -gt 0) {
+            throw '有 DSH 服务未能停止，无法安全替换 runtime。请手动停止后重试。'
         }
     }
     else {
         $owner = Get-PortOwner -Port $Port
-        if ($owner -and -not $owner.IsDsh) {
-            Write-Warn2 "端口 $Port 被非 DSH 进程占用，跳过停止（不影响更新）"
+        if ($owner) {
+            if ($owner.IsDsh) {
+                Write-Note "端口 $Port 上有另一个 DSH 服务（PID $($owner.ProcessId)），不属于当前启动器，本次不动它"
+            }
+            else {
+                Write-Warn2 "端口 $Port 被非 DSH 进程占用，跳过停止（不影响更新）"
+            }
         }
     }
 
     # ----- 安装 -----------------------------------------------------------
-    $action = if ($comparison -eq 0) { "重装 $current" } elseif ($current) { "$current -> $targetVersion" } else { "安装 $targetVersion" }
+    $useLocalCache = $false
+    $cachedRollback = Get-DshRollbackCacheVersion
+    if ($cachedRollback -and $comparison -ne 0 -and $current) {
+        $useLocalCache = ((Compare-Semver ([string]$cachedRollback) ([string]$targetVersion)) -eq 0)
+    }
+
+    $action = if ($comparison -eq 0) { "重装 $current" }
+        elseif ($useLocalCache) { "切换到本机保留的上一版本 $targetVersion（不访问 npm）" }
+        elseif ($current) { "$current -> $targetVersion" }
+        else { "安装 $targetVersion" }
     Write-Step "安装 DSH $action"
 
     $installed = Install-DshVersion -Version $targetVersion -AllowCancel
@@ -291,12 +299,7 @@ try {
     Write-Step '校验安装'
     Write-Note '运行 dsh --version 确认可执行…'
 
-    $binPath = Get-DshBinPath
-    if (-not (Test-Path $binPath)) { throw "安装后找不到入口文件: $binPath" }
-
-    $reported = (& node $binPath --version 2>&1 | Select-Object -First 1)
-    $reported = ("$reported").Trim()
-    if ($LASTEXITCODE -ne 0) { throw '运行 dsh --version 失败' }
+    $reported = Get-DshReportedVersion -Root $script:DshLauncher.Runtime
 
     if ((Compare-Semver $reported $installed) -ne 0) {
         throw "版本自检不一致：state 记录 $installed，dsh --version 报告 $reported"
@@ -324,6 +327,10 @@ try {
     $remainingHistory = @(Get-DshVersionHistory)
     if ($remainingHistory.Count -gt 0) {
         Write-Note "可回退: $($remainingHistory -join ', ')（菜单按 R，或 .\update-dsh.ps1 -Rollback）"
+    }
+    $keptPrevious = Get-DshRollbackCacheVersion
+    if ($keptPrevious) {
+        Write-Note "本机保留上一版 $keptPrevious（回退时直接切换）；更早版本回退时从 npm 下载"
     }
 
     # ----- 重启 -----------------------------------------------------------

@@ -82,22 +82,20 @@ function Invoke-DshAction {
 function Show-Menu {
     # 先取一次状态，把关键信息显示在菜单顶部。
     $version = Get-InstalledDshVersion
-    $instances = @(Get-DshInstances)
+    $services = @(Get-DshOwnedServices)
 
     $versionText = if ($version) { $version } else { '未安装' }
 
-    # 多开之后菜单顶部要能看出跑着几个实例。
-    if ($instances.Count -eq 0) {
+    # 单实例：显示当前服务或未运行；旧版多开遗留的多个服务只作兼容提示。
+    if ($services.Count -eq 0) {
         $owner = Get-PortOwner -Port $script:DshLauncher.DefaultPort
         $serviceText = if (-not $owner) { '未运行' } else { "端口被 $($owner.Name) 占用" }
     }
-    elseif ($instances.Count -eq 1) {
-        $ports = ($instances[0].Ports | Sort-Object) -join ', '
-        $serviceText = "运行中 1 个 (端口 $ports)"
+    elseif ($services.Count -eq 1) {
+        $serviceText = "运行中 (端口 $($services[0].Port))"
     }
     else {
-        $allPorts = ($instances | ForEach-Object { $_.Ports } | Sort-Object -Unique) -join ', '
-        $serviceText = "运行中 $($instances.Count) 个 (端口 $allPorts)"
+        $serviceText = "旧版遗留 $($services.Count) 个服务（可按 P 一并停止）"
     }
 
     $homeText = Split-Path $script:DshLauncher.Home -Leaf
@@ -139,7 +137,7 @@ function Show-Menu {
     Write-Host '    [T]  查看当前状态' -ForegroundColor White
     Write-Host '    [U]  更新 DSH（从 npm）' -ForegroundColor White
     Write-Host '    [R]  回退到上一个版本' -ForegroundColor White
-    Write-Host '    [P]  停止 DSH（多个实例时可选择）' -ForegroundColor White
+    Write-Host '    [P]  停止 DSH' -ForegroundColor White
     Write-Host ''
     Write-Host '    [H]  HTTPS 证书管理（查看 / 信任 / 重建）' -ForegroundColor White
     Write-Host '    [C]  更新启动器自身' -ForegroundColor DarkGray
@@ -154,7 +152,7 @@ if ($Action) {
     # 迁移到固定位置放在最前：搬完会在同一个进程里接续执行，
     # 路径常量随之指向新目录，不需要重启，也不会中断。
     if (-not $NoRelocate) {
-        $null = Invoke-LauncherRelocate -Yes:(-not (Test-InteractiveConsole))
+        $null = Invoke-LauncherRelocate
     }
 
     # 快捷方式同样每次启动都检查。迁移之后 Home 已经指向新目录，

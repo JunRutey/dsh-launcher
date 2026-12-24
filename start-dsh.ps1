@@ -10,7 +10,8 @@
     首次运行时若尚未安装，会自动安装一个与本机 Node 兼容的最新发行版。
 
 .PARAMETER Port
-    监听端口，默认 3080。若该端口已被本脚本启动的旧 DSH 进程占用，会先结束它。
+    监听端口，默认 3080。已有本启动器运行的服务时会直接复用并打开页面；
+    端口被其他程序占用时会明确报错，不再自动另开一个实例。
 
 .PARAMETER Workspace
     启动目录，决定 dsh web 的默认工作区。
@@ -37,13 +38,6 @@
     用纯 HTTP 启动，不生成也不信任任何证书。
     此时通过局域网地址访问将无法录音（127.0.0.1 除外）。
 
-.PARAMETER DataDir
-    这次启动用哪个数据目录。
-      shared    共用 ~\.dsh（默认）
-      isolated  用本目录下的 .dsh，适合多开做隔离测试
-    不指定时：主目录静默用共用；只有实例目录（dsh-launcher-a … -z）
-    才会交互询问一次。
-
 .PARAMETER Install
     强制重装当前记录的版本（修复用）。
 
@@ -63,9 +57,6 @@
     .\start-dsh.ps1 -LanHost 192.168.1.10 -NoBrowser
 
 .EXAMPLE
-    .\start-dsh.ps1 -DataDir isolated
-
-.EXAMPLE
     .\start-dsh.ps1 -Lan -Tls -NoBrowser
 #>
 [CmdletBinding()]
@@ -77,8 +68,6 @@ param(
     [string]$LanHost = '',
     [switch]$Tls,
     [switch]$NoTls,
-    [ValidateSet('', 'shared', 'isolated')]
-    [string]$DataDir = '',
     [switch]$Install,
     [switch]$Yes,
     [int]$WaitSeconds = 90
@@ -96,6 +85,54 @@ try {
 
     $nodeVersion = Get-LocalNodeVersion
     Write-Ok "Node.js $nodeVersion"
+
+    # ----- 已有服务：单实例复用 -------------------------------------------
+    # 单实例启动器不再因为端口被自己的旧服务占用就另开一个。直接把已有
+    # 服务当作当前服务，打开它启动时打印的带 token 地址。
+    $runningServices = @(Get-DshOwnedServices)
+    if ($runningServices.Count -gt 0) {
+        if ($Install) {
+            throw "DSH 正在运行（PID $($runningServices[0].ProcessId)），请先运行 stop-dsh.ps1 再重装。"
+        }
+
+        $existing = $runningServices[0]
+        if ($runningServices.Count -gt 1) {
+            Write-Warn2 "检测到 $($runningServices.Count) 个旧版多开遗留的服务；复用 PID $($existing.ProcessId)，运行 stop-dsh.ps1 可全部停止"
+        }
+        Write-Ok "DSH 已在运行，复用现有服务（PID $($existing.ProcessId)，端口 $($existing.Port)）"
+        $existingUrl = Get-DshServiceUrl -Service $existing
+
+        Write-Host ''
+        Write-Host '  DSH Web UI 已在运行' -ForegroundColor Green
+        Write-Host "  PID:  $($existing.ProcessId)"
+        Write-Host "  端口: $($existing.Port)"
+        if ($existingUrl) {
+            Write-Host "  地址: $existingUrl"
+        }
+        else {
+            Write-Warn2 '未能从启动日志恢复当前访问地址，请查看日志或先停止再重新启动'
+        }
+
+        if ($existing.LanAddress -and $existingUrl -and $existingUrl -match '^(https?)://[^/]+(/.*)?$') {
+            $scheme = $Matches[1]
+            $path = if ($Matches[2]) { $Matches[2] } else { '/' }
+            Write-Note "局域网 $scheme`://$($existing.LanAddress):$($existing.Port)$path"
+        }
+        Write-Host ''
+
+        if ($NoBrowser) {
+            Write-Note '已跳过打开浏览器（-NoBrowser）'
+        }
+        elseif ($existingUrl) {
+            Write-Step '打开浏览器'
+            if (Open-DshUrl -Url $existingUrl) { Write-Ok '已在默认浏览器中打开' }
+            else { Write-Warn2 '请手动复制上面的地址到浏览器' }
+        }
+
+        Write-Host ''
+        Write-Note '停止服务: .\stop-dsh.ps1'
+        exit 0
+    }
 
     # ----- 版本选择 -------------------------------------------------------
     $version = Get-DshRunVersion
@@ -154,7 +191,8 @@ try {
     }
 
     # ----- 端口 -----------------------------------------------------------
-    # 多开：端口被占就自动往后找空闲的，而不是杀掉别人或直接报错。
+    # 单实例：自己的服务在上面的复用分支已经处理；这里只确认目标端口可用。
+    # 端口被别的程序占用时明确报错，让用户自己决定换端口还是先停占用者。
     Write-Step "准备端口"
 
     if (Test-PortFree -Port $Port) {
@@ -162,25 +200,14 @@ try {
     }
     else {
         $owner = Get-PortOwner -Port $Port
-        if ($owner -and -not $owner.IsDsh) {
-            $auto = Find-FreePort -StartPort $Port
-            if (-not $auto) { throw "端口 $Port 被 $($owner.Name) (PID $($owner.ProcessId)) 占用，且找不到其他空闲端口。" }
-            Write-Warn2 "端口 $Port 被 $($owner.Name) (PID $($owner.ProcessId)) 占用，改用 $auto"
-            $Port = $auto
+        if ($owner -and $owner.IsDsh) {
+            throw "端口 $Port 已被另一个 DSH 服务占用（PID $($owner.ProcessId)），且不属于当前启动器的 runtime。请先停止它，或用 -Port 换一个端口。"
         }
-        elseif ($owner -and $owner.IsDsh) {
-            # 已经有一个 DSH 在跑：默认再多开一个，而不是把它停掉。
-            $auto = Find-FreePort -StartPort ($Port + 1)
-            if (-not $auto) { throw "端口 $Port 已被另一个 DSH 实例占用 (PID $($owner.ProcessId))，且找不到其他空闲端口。" }
-            Write-Ok "已有实例占用 $Port，新实例使用 $auto（多开）"
-            $Port = $auto
+        elseif ($owner) {
+            throw "端口 $Port 被 $($owner.Name) (PID $($owner.ProcessId)) 占用，且不是 DSH 服务。请先停止它，或用 -Port 换一个端口。"
         }
         else {
-            # 端口被占但拿不到归属（受限环境）：直接换一个。
-            $auto = Find-FreePort -StartPort ($Port + 1)
-            if (-not $auto) { throw "端口 $Port 不可用，且找不到其他空闲端口。" }
-            Write-Note "端口 $Port 不可用，改用 $auto"
-            $Port = $auto
+            throw "端口 $Port 不可用。请换一个端口：.\start-dsh.ps1 -Port 3081"
         }
     }
 
@@ -198,13 +225,6 @@ try {
         }
     }
     Write-Note "工作区: $Workspace"
-
-    # ----- 数据目录 -------------------------------------------------------
-    # -DataDir 显式指定了就照办；没指定时主目录静默用共用，
-    # 只有实例目录（-a … -z）才会问一句，避免常驻实例把每次启动都打断。
-    $dshHome = Select-DshHome -Yes:$Yes -Mode $DataDir
-    if ($dshHome) { Write-Note "数据目录: $dshHome（本实例独立）" }
-    else { Write-Note "数据目录: 共用（默认）" }
 
     # ----- 连接方式 -------------------------------------------------------
     # 先定协议再选地址：地址列表的说明文字要写成 https:// 还是 http://，
@@ -268,7 +288,6 @@ try {
         BinPath     = $binPath
         Port        = $Port
         Workspace   = $Workspace
-        DshHome     = $dshHome
         HostAddress = $lanAddress
         WaitSeconds = $WaitSeconds
     }
@@ -278,10 +297,6 @@ try {
     }
     $launch = Start-DshWebServer @launchArgs
     Write-Ok "服务已就绪 (PID $($launch.ServiceId))"
-
-    # 登记到实例表，之后停服务/状态查询靠它识别归属（不依赖 CIM）。
-    # 顺带记下是否 HTTPS：状态脚本要按它显示协议，不能一律猜 http。
-    Register-DshInstance -ProcessId $launch.ServiceId -Port $Port -LauncherHome $script:DshLauncher.Home -DshHome $dshHome -LanAddress $lanAddress -UseTls $useTls
 
     # ----- 打开浏览器 -----------------------------------------------------
     Write-Host ''
@@ -322,8 +337,6 @@ try {
         }
     }
 
-    $otherCount = @(Get-DshInstances).Count
-    if ($otherCount -gt 1) { Write-Host "  实例: 共 $otherCount 个在跑（多开）" }
     Write-Host ''
 
     if ($NoBrowser) {

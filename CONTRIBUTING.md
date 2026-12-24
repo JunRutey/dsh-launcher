@@ -288,19 +288,9 @@ $servicePid = [int]$map[$Port]     # 这个才是 node
 
 ### 12e. 启动流程里不要再插中途提问
 
-`L` 和 `S` 必须都是「按一次 → 启动 → 自动打开浏览器」。v1.3.1 违反过这一条，代价是用户以为 `L` 坏了：
+`L` 和 `S` 应当都是「按一次 → 启动 → 自动打开浏览器」。启动流程只保留本次运行真正需要决定的问题（首次安装确认、连接方式、访问地址）。数据目录已经固定交给 DSH 自己的规则（显式配置 → `DSH_HOME` → `~/.dsh`），启动器不再询问「共用还是独立」。
 
-`Select-DshHome` 原来的提问条件是「当前在实例目录 **或** 已有别的实例在跑」。第二项在真实使用中是**恒真**的——3080 上的常驻实例就是用户自己为了用 Web UI 开着的那一个——于是每次 `S` / `L` 都先弹一次 `[S] 共用 / [I] 独立`，必须再按一次 `S` 才继续。用真实控制台驱动菜单复现时看得很清楚：按 `L` 后停在「数据目录 请按键」，再按 `S` 才走到「启动 dsh web」。
-
-现在的规则：
-
-```powershell
-# 只有实例目录（dsh-launcher-a … -z）才问
-$isInstanceDir = ((Split-Path $script:DshLauncher.Home -Leaf) -match '-[a-z]$')
-if (-not $isInstanceDir) { return '' }        # 主目录 → 静默用共用
-```
-
-需要指定时由 `-DataDir shared|isolated` 显式给出，非交互场景也不会卡住。**新增任何会打断启动的提问前，先问一句：常驻实例的场景下它会不会每次都弹。**
+**新增任何会打断启动的提问前，先问一句：常驻服务的场景下它会不会每次都弹。** 能从已有状态或参数静默决定的，就不要变成问题；服务已经在运行时再次按 `S` 直接复用并打开页面，也不要再问一遍连接方式。
 
 另外必须同时设置 `DSHW_TRUSTED_HOSTS`，否则页面能打开（HTTP 200）但所有 `/api/*`、`/dsh-whale/*` 一律被拒——
 
@@ -392,19 +382,22 @@ $map = Get-ListeningMap
 $stillThere = @($map.Values | Where-Object { $_ -eq $ProcessId }).Count -gt 0
 ```
 
-### 19. 实例归属要有不依赖系统接口的兜底
+### 19. 进程归属必须精确，不能靠宽松关键字或会过期的 PID 名单
 
-判断「这个 PID 是不是我们的 DSH」最准的是命令行，但命令行依赖 CIM。CIM 不可用时只剩可执行文件路径，无法区分。
+v1.2.0–v1.5.0 为了多开，用「命令行含 `dsh` 且含 `web`/`lib\bin.js`」判断归属，再加一份 `~/.dsh/launcher-instances.json` 登记表兜底。这条路线已经移除，原因有两个：
 
-所以启动成功后写一份实例登记表（`~/.dsh/launcher-instances.json`），记 PID、端口、目录。停止时两条路任一成立即可：命令行匹配，或登记表里有这个 PID。
+- **关键字误判**：实测 `dsh-mobile-plugin\lib\sidecar-facade-worker.cjs` 的完整路径含 `dsh`，又位于 `~\.dsh\profiles\web\` 下，同时命中 `web`，被识别成第二个 DSH 实例。它会出现在状态和停止列表里，更新时还会被当作可停目标。
+- **登记表不可靠**：清理逻辑无法确认端口空闲的死进程已经死了，于是死条目长期保留；旧 PID 被系统复用后，单凭 PID 在表里就认定为 DSH，可能误伤无关进程。
 
-登记表的清理要保守：只有「端口被别的 PID 占着」才能确定实例不在了，其余情况宁可多留一条。
+现在只认一条：命令行必须匹配 `@deepseek-ai\dsh\lib\bin.js` 入口后跟 `web` 子命令，并且入口路径属于当前启动器的 `runtime`。PID 只是从监听端口查到的定位值，不是所有权证明。CIM 读不到命令行时宁可拒绝停止，也不靠过期登记或关键字兜底。
+
+同一个真实服务可能监听主端口、inspector 和插件 RPC 等多个端口。业务端口只取启动参数里的 `--port`，不要把该 PID 的全部监听端口都展示成「实例端口」。
 
 ### 20. `[Parameter(Mandatory)]` 会拒绝空集合
 
 ```powershell
-# XX 停掉最后一个实例时抛「无法将自变量绑定到参数 'Entries'，因为它是空集合」
-function Save-Registry {
+# XX 删除最后一条记录时抛「无法将自变量绑定到参数 'Entries'，因为它是空集合」
+function Save-Entries {
     param([Parameter(Mandatory)][array]$Entries)
 }
 ```
@@ -417,7 +410,7 @@ Mandatory 对集合类型要求**非空**。而「删掉最后一条」传进去
 param([array]$Entries = @())
 ```
 
-同理，辅助性质的操作（写登记表、清缓存）要 `try { } catch { }` 包住，别让它们的失败盖掉已经成功的主操作。
+同理，辅助性质的操作（写状态、清缓存）要 `try { } catch { }` 包住，别让它们的失败盖掉已经成功的主操作。
 
 ### 21. 快捷方式不能只在首次运行时建
 
@@ -429,23 +422,31 @@ param([array]$Entries = @())
 - 存在但指向不对（目录被搬过）→ 修正
 - 存在且正确 → 什么都不做
 
-**多开要注意命名冲突**：`dsh-launcher-a` 和 `dsh-launcher` 如果都用「DSH 工具箱.lnk」，后启动的会覆盖前一个。所以实例目录的快捷方式名带后缀，见 `Get-DesktopShortcutName`。
-
 调用点有两处：菜单路径（安装之前就建，不该等 600 MB 下完）和 `-Action` 路径（迁移之后建，这样指向的是新位置）。
 
-### 22. 更新必须先留后路
+### 22. 更新必须先留后路，且本地只缓存紧邻上一版
 
 `npm install --prefix runtime` 是**原地覆盖** `node_modules`。下载到一半断网、磁盘满、用户按 `C` 取消，都会留下一个装了一半的目录——而此时旧版本已经被破坏，用户既没有新版本也没有旧版本，连 `dsh` 都起不来。
 
 `Install-DshVersion` 的做法：
 
 ```powershell
-Move-Item $nodeModules $backupDir   # 同盘改名，瞬间完成，不占额外空间
+Move-Item $nodeModules $backupDir          # 当前安装先改名，同盘瞬间完成
+Move-Item $previousCache $oldCacheStash    # 更老的上一版缓存也只改名，不急着删
 # ... npm install ...
-# 成功 → 删除 backupDir；失败 → 改回来
+# 检查 package.json 版本，并真正运行 dsh --version
+# 成功 → backupDir 轮换成 runtime\previous\node_modules，再删 oldCacheStash
+# 失败 → 删半成品、backupDir 还原、oldCacheStash 放回原处
 ```
 
-改名失败（文件被占用，比如还有实例在跑）时不阻断更新，但要明确告诉用户「失败后无法自动回滚」，而不是假装有保护。
+要点：
+
+- **完整安装只留当前 + 紧邻上一版。** 上一版放在 `runtime\previous\`，和活动安装同盘，所以回退时只需目录改名互换，不下载也不复制。每次成功换版本，旧缓存才会被新离开的版本替换；更早的版本只留版本号，回退时从 npm 下载。
+- **稳态两份，更新峰值三份。** 下载阶段同时有旧安装临时备份、新安装和原来的上一版缓存；校验通过后才清掉临时备份和更老缓存。不要为了省更新峰值提前删原缓存，否则下载失败会连原回退路径一起丢。
+- **重装当前版本不轮换。** 目标版本等于当前版本时，原上一版缓存保持不动。
+- **先自检再提交。** `package.json` 版本一致还不够，必须运行入口 `dsh --version` 并比对版本，通过后才轮换缓存。自检失败走与 npm 失败相同的还原分支。
+- **暂存失败要中止。** 文件被占用（比如实例还在跑）时改名失败，就明确报错并让用户先停止 DSH，不能继续原地覆盖。
+- **本地回退也要验证。** 命中缓存时先运行缓存里的 bin 验证可执行；坏了就回退到 npm 重装，不交换一个坏目录。交换本身按「当前→临时、缓存→当前、临时→缓存」执行，中途失败尽量还原。
 
 ### 23. `state.json` 要在校验之后写
 
@@ -473,7 +474,7 @@ v1.4.0 把它并进启动流程：按一次 `S`，`Select-AccessAddress` 列出�
 
 ### 26. 回退历史只在 `Save-DshState` 里维护
 
-版本历史（`state.json` 的 `history`）是回退功能的唯一数据来源。规则集中在一个地方：
+版本历史（`state.json` 的 `history`）是回退**候选名单**的唯一数据来源；它只存版本号，不保存整份安装。规则集中在一个地方：
 
 ```powershell
 $newHistory = @()
@@ -488,6 +489,9 @@ foreach ($entry in $history) { ... 去重、跳过 $Version ... }
 - **`history` 必须序列化成数组。** 只有一个元素时 `ConvertTo-Json` 会退化成字符串，读回来 `.Count` 在 StrictMode 下直接抛错。写入时显式 `@($newHistory)`。
 - **`-Rollback` / `-Version` 不受「默认不降级」拦截。** 那两个参数本身就是明确要求换到别的版本；`-Force` 只用于 `U` 列表里手动挑旧版本。
 - 读侧（`Get-DshVersionHistory`）还要再过滤一次：跳过等于当前版本的、跳过解析不出 semver 的、去重。用户可能手改 `state.json`。
+- **本地有没有文件是另一个问题。** `history` 最多 10 项只为保留选择能力；`Get-DshRollbackCacheVersion` 只认 `runtime\previous` 里紧邻当前版本的那一份。`Select-DshRollbackVersion` 按这个结果标注「本机缓存」或「从 npm 下载」，`Install-DshVersion` 命中缓存就交换，否则照常 npm 安装并轮换缓存。
+- **回退后同样轮换。** 从 B 退到缓存的 A 后，缓存变成 B；从 B 回退到更早的 C（走 npm）后，缓存变成刚离开的 B，不能继续留 A。
+- **失败不破坏原缓存。** npm 安装时旧缓存只改名为 `previous.old-<guid>` 暂存；失败就放回，成功轮换后才删。
 
 ## 自更新是怎么工作的
 
@@ -506,33 +510,25 @@ foreach ($entry in $history) { ... 去重、跳过 $Version ... }
 
 ## 首次运行会搬家
 
-脚本不在 `文档\dsh-launcher` 时，`Move-LauncherToRecommendedHome` 会把它搬过去，然后 `Invoke-LauncherRelocate` 用目标位置的 `.cmd` 重启一份新进程，原进程退出。
-
-**为什么不就地改路径继续跑：** `$script:DshLauncher` 全是按 `$PSScriptRoot` 算出来的，就地改它等于让同一个进程里两套路径并存，之后每处都要判断该用哪套。重启一份最省事。
+脚本不在 `文档\dsh-launcher` 时，`Invoke-LauncherRelocate` 调 `Select-LauncherHome` 决定目标，复制受管脚本，再在**同一个进程里重新 dot-source** 新位置的 `dsh-common.ps1`，随后清理源目录。具体机制和 Windows 工作目录的坑见第 16、17 条。
 
 **只搬受管脚本**（`$LauncherManagedFiles`），绝不碰 `runtime\`、`logs\`、`workspace\`、`state.json`——那是用户数据和几百 MB 的运行时。
 
-**目标已存在时按版本号决策**：目标不比当前旧就直接用目标（不用旧脚本盖掉新脚本），只有目标更旧才覆盖脚本。`runtime` 与 `state.json` 两种情况都保留。
+**目标已存在时自动按版本号决策**：目标脚本不比当前旧就直接沿用目标（不用旧脚本盖掉新脚本），只有主目录脚本更旧才把当前脚本复制过去。`runtime` 与 `state.json` 两种情况都保留。只有一个主目录，不再询问是否新建 `-a…-z` 实例目录。
 
-**删源目录**是用户明确选择的行为，前提是目标目录四个关键文件（`dsh-common.ps1`、`dsh-launcher.ps1`、`dsh-launcher.cmd`、`start-dsh.ps1`）都在。缺任何一个都保留源目录。
+**删源目录**的前提是已经成功复制到主目录，且目标目录四个关键文件（`dsh-common.ps1`、`dsh-launcher.ps1`、`dsh-launcher.cmd`、`start-dsh.ps1`）都在。缺任何一个都保留源目录。
 
 开发调试时用 `-NoRelocate` 跳过整段逻辑。
 
-## 多开是怎么实现的
+## 单实例与进程识别
 
-**目录家族。** 一个「推荐位置」其实是一个家族：`dsh-launcher`、`dsh-launcher-a` … `dsh-launcher-z`。`Test-LauncherAtRecommendedHome` 认整个家族，所以 `-a` 目录不会被当成「需要迁移」再搬一次。
+**一个主目录、一个 runtime、一个 Web 服务。** 多开、实例目录家族、独立数据目录和全局登记表已经移除；旧版留下的其他实例目录不会自动删除，但新脚本不再管理它们。
 
-**端口。** 启动时 `Test-PortFree` 判断，被占就 `Find-FreePort` 往后找。不再杀已有实例——这正是多开的前提。
-
-**实例识别。** 三层依据，从准到宽：
-
-1. 实例登记表（`~/.dsh/launcher-instances.json`）——自己写的，不依赖任何系统接口
-2. 进程命令行匹配 `dsh` + `web|bin.js`——需要 CIM
-3. `netstat` 的端口→PID 映射——用来确认存活，不判断归属
-
-**停止。** 只认 PID。`stop-dsh.ps1` 在只有一个实例时直接停，多个时列出让用户单键选。
-
-**数据目录。** `Get-DshHomeChoices` 提供共用 `~/.dsh` 和实例独立两种，`Select-DshHome` 只在多开场景（已有别的实例，或当前目录是 `-x` 实例目录）才询问，单实例保持静默。`Start-DshWebServer` 通过临时设置 `$env:DSH_HOME` 再还原的方式把值传给子进程。
+- `Get-DshOwnedServices` 扫描 `Get-ListeningMap` 的端口→PID，再逐个取命令行。只有入口是当前 `runtime` 的 `@deepseek-ai\dsh\lib\bin.js`、子命令是 `web` 的进程才算当前启动器的服务。
+- 主端口从命令行 `--port` 取；`--host` 用于还原局域网绑定地址，`--tls-cert` 用于判断 HTTPS。不要从登记表或「第一个监听端口」猜。
+- `start-dsh.ps1` 在执行连接方式、访问地址等提问前先检查已有服务：存在就复用，并用 `Get-DshServiceUrl` 读取最近一次 `dsh-web-*.log` 里带 token 的地址打开；`-Install` 遇到运行中则要求先停止。
+- 目标端口空闲才启动。被其他程序或其他 runtime 的 DSH 占用时直接报错，不自动换端口。`Start-DshWebServer` 不再写实例登记，也不再临时改 `DSH_HOME`。
+- `stop-dsh.ps1` 不带参数时停止当前 runtime 的 DSH（若升级前遗留同 runtime 的多个服务会一并收尾）；`-Port` 只停该端口上的自有服务，`-ProcessId` 也只接受精确匹配当前 runtime 的进程。`update-dsh.ps1` 在安装前同样只停这些自有服务，停止失败就中止更新。
 
 ## 发版
 

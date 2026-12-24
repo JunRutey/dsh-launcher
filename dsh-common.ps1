@@ -70,9 +70,11 @@ $script:DshLauncher = [pscustomobject]@{
     RecommendedHome = $script:RecommendedHome
 
     # 启动器自身的信息（与 DSH 版本无关）。
-    Version = '1.5.0'
-    # 记住多少个"以前用过的版本"供回退。每个只占一行 JSON，
+    Version = '2.0.0'
+    # 历史列表记住多少个"以前用过的版本"供回退。每个只占一行 JSON，
     # 留 10 个足够覆盖一次不满意的大更新，又不至于把 state.json 撑大。
+    # 注意：这里只记版本号，不保留每个版本的安装文件。本机只缓存紧邻
+    # 当前版本的上一版（runtime\previous），更早的版本回退时从 npm 拉取。
     VersionHistoryLimit = 10
     # 发布仓库。自更新按这里拼 GitHub API 地址。
     RepoOwner = 'JunRutey'
@@ -1319,10 +1321,64 @@ function Get-DshBinPath {
     Join-Path $script:DshLauncher.Runtime 'node_modules\@deepseek-ai\dsh\lib\bin.js'
 }
 
+function Get-DshRuntimeVersionAt {
+    <#
+        读取某个 npm prefix（runtime 或上一版缓存）里实际装着的 DSH 版本。
+    #>
+    param([Parameter(Mandatory)][string]$Root)
+
+    $manifest = Join-Path $Root 'node_modules\@deepseek-ai\dsh\package.json'
+    if (-not (Test-Path -LiteralPath $manifest)) { return $null }
+    try { return ((Get-Content -LiteralPath $manifest -Raw -Encoding UTF8) | ConvertFrom-Json).version } catch { return $null }
+}
+
 function Get-InstalledDshVersion {
-    $manifest = Join-Path $script:DshLauncher.Runtime 'node_modules\@deepseek-ai\dsh\package.json'
-    if (-not (Test-Path $manifest)) { return $null }
-    try { return ((Get-Content $manifest -Raw -Encoding UTF8) | ConvertFrom-Json).version } catch { return $null }
+    return (Get-DshRuntimeVersionAt -Root $script:DshLauncher.Runtime)
+}
+
+function Get-DshReportedVersion {
+    <#
+        真正启动一次某个 prefix 里的 dsh --version，验证入口文件不只能被
+        读到，还能在本机 Node 上跑起来。安装和本地缓存切换都以它为准，
+        校验不过就不能提交回退缓存轮换。
+    #>
+    param([Parameter(Mandatory)][string]$Root)
+
+    $bin = Join-Path $Root 'node_modules\@deepseek-ai\dsh\lib\bin.js'
+    if (-not (Test-Path -LiteralPath $bin)) { throw "找不到 DSH 入口文件: $bin" }
+
+    # 不要把输出接给 Select-Object -First 1：提前截断管道会让 node 拿到
+    # 关闭的 stdout，退出码变成 -1，正常输出反而被误判成失败。
+    $output = @(& node $bin --version 2>&1)
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 0) { throw "运行 dsh --version 失败（退出码 $exitCode）" }
+    $reported = ''
+    if ($output.Count -gt 0) { $reported = ([string]$output[0]).Trim() }
+    return $reported
+}
+
+function Get-DshRollbackCachePath {
+    <#
+        本机上一版安装的存放位置。放在 runtime 里面，继续享受 runtime/ 的
+        gitignore 规则；只保留紧邻当前版本的那一份，不按历史列表逐版留。
+    #>
+    return (Join-Path $script:DshLauncher.Runtime 'previous')
+}
+
+function Get-DshRollbackCacheVersion {
+    <#
+        返回本机缓存中可用的上一版版本号；缓存不存在、缺入口文件或版本号
+        不合法时返回 $null，让调用方退回 npm 安装，而不是切到一个坏目录。
+    #>
+    $cache = Get-DshRollbackCachePath
+    $version = Get-DshRuntimeVersionAt -Root $cache
+    if ([string]::IsNullOrWhiteSpace([string]$version)) { return $null }
+
+    $bin = Join-Path $cache 'node_modules\@deepseek-ai\dsh\lib\bin.js'
+    if (-not (Test-Path -LiteralPath $bin)) { return $null }
+
+    try { $null = ConvertTo-SemverParts ([string]$version) } catch { return $null }
+    return [string]$version
 }
 
 function Get-DshState {
@@ -1346,7 +1402,9 @@ function Save-DshState {
 
     # ----- 版本历史 -------------------------------------------------------
     #
-    # 记录“这次被换下来的版本”，供回退用。规则：
+    # 记录“这次被换下来的版本”，供回退列表使用。这里只存版本号（一行 JSON），
+    # 不表示每个历史版本都留有完整文件；完整安装只缓存紧邻当前版本的上一版。
+    # 规则：
     #   * 上一个记录版本排到历史最前；
     #   * 新版本自己从历史里剔掉（它现在是用着的那个）；
     #   * 去重、按上限截断。
@@ -1428,7 +1486,9 @@ function Get-DshRunVersion {
 
 function Get-DshVersionHistory {
     <#
-        以前用过、被换下来的版本，最近的在前。
+        以前用过、被换下来的版本，最近的在前。这里只提供候选版本号；
+        目标是否在本机有完整文件，由 Get-DshRollbackCacheVersion 另外判断，
+        没有命中就由 Install-DshVersion 从 npm 拉取。
 
         只由 Save-DshState 维护。这里额外过滤两种条目，避免用户手改
         state.json 或旧版 state 缺字段时把选择器弄脏：
@@ -1463,6 +1523,9 @@ function Select-DshRollbackVersion {
         这里不预先校验 Node 兼容性：历史版本本来就在这台机器上跑过，
         理论上仍然兼容；真不兼容会在安装/启动时明确报错，比现在为了
         一次列表付几十次 npm 往返划算。
+
+        列表同时标明来源：只有紧邻当前版本的上一版有本机完整文件，可直接
+        互换；更早的历史版本只留了版本号，选中后从 npm 下载。
     #>
     param([string]$CurrentVersion = '')
 
@@ -1477,6 +1540,7 @@ function Select-DshRollbackVersion {
     for ($code = 65; $code -le 90; $code++) { $labels += [string][char]$code }
 
     $shown = @($history | Select-Object -First $labels.Count)
+    $cachedVersion = Get-DshRollbackCacheVersion
 
     Write-Host ''
     Write-Host '  可回退的版本（最近的在前）' -ForegroundColor Cyan
@@ -1485,7 +1549,16 @@ function Select-DshRollbackVersion {
     Write-Host "    当前  $currentText" -ForegroundColor Green
     Write-Host ''
     for ($i = 0; $i -lt $shown.Count; $i++) {
-        Write-Host ("    [{0}]    {1}" -f $labels[$i], $shown[$i]) -ForegroundColor White
+        $fromCache = $false
+        if ($cachedVersion) {
+            try { $fromCache = ((Compare-Semver ([string]$cachedVersion) ([string]$shown[$i])) -eq 0) } catch { }
+        }
+        if ($fromCache) {
+            Write-Host ("    [{0}]    {1}  （本机缓存，直接切换）" -f $labels[$i], $shown[$i]) -ForegroundColor Green
+        }
+        else {
+            Write-Host ("    [{0}]    {1}  （从 npm 下载）" -f $labels[$i], $shown[$i]) -ForegroundColor White
+        }
     }
     Write-Host ''
     Write-Host '    [0]    取消（不做任何改动）' -ForegroundColor DarkGray
@@ -1509,6 +1582,74 @@ function Select-DshRollbackVersion {
     }
 }
 
+function Restore-DshCachedVersion {
+    <#
+        把本机保留的上一版与当前安装互换：
+          当前 B + 缓存 A  ->  当前 A + 缓存 B
+        只做同盘目录改名，不下载、不复制，也不会同时留下第三份完整安装。
+        改名失败时尽量还原到交换前的布局，避免用户既进不去新版也回不了旧版。
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Version,
+        [switch]$Quiet
+    )
+
+    $runtime = $script:DshLauncher.Runtime
+    $cacheDir = Get-DshRollbackCachePath
+    $nodeModules = Join-Path $runtime 'node_modules'
+    $cachedModules = Join-Path $cacheDir 'node_modules'
+    # 用唯一临时名，避免和 npm 安装用的 node_modules.old 抢同一个路径。
+    $parkedModules = Join-Path $runtime ('node_modules.rollback-' + [guid]::NewGuid().ToString('N'))
+
+    if (-not $Quiet) { Write-Note "发现本机保留的上一版 $Version，直接从本地切换（不访问 npm）" }
+
+    $hadActive = Test-Path -LiteralPath $nodeModules
+    if ($hadActive) {
+        try { Move-Item -LiteralPath $nodeModules -Destination $parkedModules -ErrorAction Stop }
+        catch {
+            throw "无法暂存当前安装（文件可能被占用）：$($_.Exception.Message) 请先停止 DSH 再回退。"
+        }
+    }
+
+    try {
+        Move-Item -LiteralPath $cachedModules -Destination $nodeModules -ErrorAction Stop
+    }
+    catch {
+        $failure = $_.Exception.Message
+        if ($hadActive) {
+            try { Move-Item -LiteralPath $parkedModules -Destination $nodeModules -ErrorAction Stop }
+            catch {
+                throw "无法切换到本机保留的 $Version：$failure 原安装停在 $parkedModules，未能自动还回：$($_.Exception.Message)"
+            }
+        }
+        throw "无法切换到本机保留的 $Version：$failure"
+    }
+
+    if ($hadActive) {
+        try {
+            Move-Item -LiteralPath $parkedModules -Destination $cachedModules -ErrorAction Stop
+        }
+        catch {
+            $failure = $_.Exception.Message
+            $reverted = $false
+            $revertFailure = ''
+            try {
+                Move-Item -LiteralPath $nodeModules -Destination $cachedModules -ErrorAction Stop
+                Move-Item -LiteralPath $parkedModules -Destination $nodeModules -ErrorAction Stop
+                $reverted = $true
+            }
+            catch { $revertFailure = $_.Exception.Message }
+
+            if ($reverted) {
+                throw "无法把切换前的版本放入本机缓存，已恢复原安装：$failure"
+            }
+            throw "已切到 $Version，但缓存轮换失败：$failure；复原失败：$revertFailure 原安装停在 $parkedModules"
+        }
+    }
+
+    return [string](Get-DshRuntimeVersionAt -Root $runtime)
+}
+
 # ---------------------------------------------------------------------------
 # 安装 / 升级
 # ---------------------------------------------------------------------------
@@ -1522,6 +1663,43 @@ function Install-DshVersion {
     )
 
     $runtime = $script:DshLauncher.Runtime
+    $cacheDir = Get-DshRollbackCachePath
+    $activeVersion = Get-InstalledDshVersion
+    $cachedVersion = Get-DshRollbackCacheVersion
+
+    # 目标就是当前版本：这是重装/修复，走 npm，不碰现有的上一版缓存。
+    $targetIsActive = $false
+    if ($activeVersion) {
+        try { $targetIsActive = ((Compare-Semver ([string]$Version) ([string]$activeVersion)) -eq 0) } catch { }
+    }
+
+    # 目标正好是本机保留的上一版：交换当前安装与缓存，不访问 npm。
+    $cachedIsTarget = $false
+    if (-not $targetIsActive -and $cachedVersion) {
+        try { $cachedIsTarget = ((Compare-Semver ([string]$Version) ([string]$cachedVersion)) -eq 0) } catch { }
+    }
+    if ($cachedIsTarget) {
+        # 清单和入口文件都在还不等于能跑：先在缓存目录里试跑一次。
+        # 能跑才交换；缓存坏了就继续走 npm 重新安装，不拿坏副本当退路。
+        $cacheProbeOk = $false
+        try {
+            $cacheReported = Get-DshReportedVersion -Root $cacheDir
+            $cacheProbeOk = ((Compare-Semver ([string]$cacheReported) ([string]$Version)) -eq 0)
+        }
+        catch { $cacheProbeOk = $false }
+
+        if ($cacheProbeOk) {
+            return (Restore-DshCachedVersion -Version $Version -Quiet:$Quiet)
+        }
+        if (-not $Quiet) {
+            Write-Warn2 "本机保留的 $Version 无法通过启动校验，改从 npm 重新安装"
+        }
+    }
+
+    # 从 npm 安装另一个版本时，安装成功后应把“离开的当前版本”保留为新的
+    # 唯一上一版。重装当前版本不算换版本，保留原来的上一版。
+    $isSwitch = -not $targetIsActive
+
     New-Item -ItemType Directory -Path $runtime -Force | Out-Null
 
     $manifestPath = Join-Path $runtime 'package.json'
@@ -1560,7 +1738,9 @@ function Install-DshVersion {
     # 新版本也没有旧版本，连 dsh 都起不来。
     #
     # 这里把现有 node_modules 改名成 node_modules.old（同盘改名，瞬间完成，
-    # 不占额外空间），装完确认新版本可用了再删掉。任何一步失败就改回来。
+    # 不占额外空间），装完确认新版本可用了，再把它轮换成唯一的上一版缓存。
+    # 任何一步失败就改回来。暂存失败必须中止：否则直接原地覆盖既保不住当前
+    # 版本，也无法保证“上一版”缓存与当前安装相邻。
     $nodeModules = Join-Path $runtime 'node_modules'
     $backupDir = Join-Path $runtime 'node_modules.old'
     $hadPrevious = Test-Path $nodeModules
@@ -1571,15 +1751,33 @@ function Install-DshVersion {
             if (Test-Path $backupDir) { Remove-Item $backupDir -Recurse -Force -ErrorAction Stop }
             Move-Item -LiteralPath $nodeModules -Destination $backupDir -Force -ErrorAction Stop
             $backedUp = $true
-            if (-not $Quiet) { Write-Note '已保留当前安装用于回滚' }
+            if (-not $Quiet) { Write-Note '已暂存当前安装，更新失败时可恢复' }
         }
         catch {
-            # 改名失败（多半是文件被占用，比如还有实例在跑）就放弃保护，
-            # 但要说清楚后果，让用户决定是否继续。
-            if (-not $Quiet) {
-                Write-Warn2 "无法备份现有安装（可能被占用）：$($_.Exception.Message)"
-                Write-Note '继续更新将直接覆盖，失败后无法自动回滚'
+            throw "无法暂存当前安装（文件可能被占用）：$($_.Exception.Message) 请先停止 DSH 再更新。"
+        }
+    }
+
+    # 真正换版本时，旧缓存先改名暂存，不立刻删除：万一下载/校验失败，
+    # 当前安装和上一份回退缓存都能原样恢复。等新版本装好、当前版本成功
+    # 写入缓存后，这份更老的缓存才会被清掉。
+    $oldCacheStash = ''
+    if ($isSwitch -and (Test-Path -LiteralPath $cacheDir)) {
+        $oldCacheStash = Join-Path $runtime ('previous.old-' + [guid]::NewGuid().ToString('N'))
+        try {
+            Move-Item -LiteralPath $cacheDir -Destination $oldCacheStash -ErrorAction Stop
+        }
+        catch {
+            $failure = $_.Exception.Message
+            $restoreNote = ''
+            if ($backedUp) {
+                try {
+                    Move-Item -LiteralPath $backupDir -Destination $nodeModules -Force -ErrorAction Stop
+                    $backedUp = $false
+                }
+                catch { $restoreNote = " 当前安装仍暂存在 $backupDir，未能自动还回：$($_.Exception.Message)" }
             }
+            throw "无法暂存旧的本机回退缓存 $cacheDir：$failure$restoreNote"
         }
     }
 
@@ -1599,6 +1797,13 @@ function Install-DshVersion {
         if (-not $installed) { throw '安装后仍读不到 DSH 版本，安装可能已失败。' }
         if ((Compare-Semver $installed $Version) -ne 0) {
             throw "安装版本不一致：期望 $Version，实际 $installed。"
+        }
+
+        # 在轮换任何旧备份和上一版缓存之前先跑一次入口，确保失败时还能
+        # 把更新前的安装和缓存原样还原，而不是提交一个跑不起来的新版本。
+        $reported = Get-DshReportedVersion -Root $runtime
+        if ((Compare-Semver $reported $installed) -ne 0) {
+            throw "版本自检不一致：安装清单 $installed，dsh --version 报告 $reported"
         }
     }
     catch {
@@ -1623,25 +1828,77 @@ function Install-DshVersion {
                 }
             }
         }
+        elseif (Test-Path -LiteralPath $nodeModules) {
+            # 首次安装失败时没有旧版本可还原，也要清掉 npm 留下的半成品。
+            try { Remove-Item -LiteralPath $nodeModules -Recurse -Force -ErrorAction Stop } catch { }
+        }
+
+        # 再把更新前就存在的上一版缓存放回原位（如果有）。
+        if ($oldCacheStash -and (Test-Path -LiteralPath $oldCacheStash)) {
+            try {
+                Move-Item -LiteralPath $oldCacheStash -Destination $cacheDir -Force -ErrorAction Stop
+            }
+            catch {
+                if (-not $Quiet) {
+                    Write-Warn2 "旧的本机回退缓存未能放回，仍在 $oldCacheStash：$($_.Exception.Message)"
+                }
+            }
+        }
 
         throw $failure.Exception.Message
     }
 
-    # 装好了：删掉备份，释放那几百 MB。
-    #
-    # 这一步以前是静默的，结果是安装结束后屏幕上只剩进度行最后那一帧
-    # （"已落盘 … 按 C 取消"）停在那里，看起来像还没结束、还等着按键。
-    # 现在先擦掉进度行，再用一条普通输出交代删了什么。
+    # 装好了：把刚离开的当前版本轮换成唯一的上一版缓存；重装同一版本时
+    # 直接删掉临时备份。轮换成功后，更老的那份缓存（已在下载前改名暂存）
+    # 才真正删除。
+    $cacheRotated = $false
     if ($backedUp) {
-        if (-not $Quiet) { Write-Note '正在删除旧版本备份…' }
-        try {
-            Remove-Item $backupDir -Recurse -Force -ErrorAction Stop
-            if (-not $Quiet) { Write-Ok '已删除旧版本备份，磁盘空间已释放' }
+        if ($isSwitch) {
+            $previousLabel = if (-not [string]::IsNullOrWhiteSpace([string]$activeVersion)) { [string]$activeVersion } else { '旧安装' }
+            if (-not $Quiet) { Write-Note "正在保留上一版本 $previousLabel 供本机回退…" }
+            try {
+                New-Item -ItemType Directory -Path $cacheDir -Force -ErrorAction Stop | Out-Null
+                Move-Item -LiteralPath $backupDir -Destination (Join-Path $cacheDir 'node_modules') -Force -ErrorAction Stop
+                $cacheRotated = $true
+                if (-not $Quiet) { Write-Ok "已保留上一版本 $previousLabel 供本机回退；更早版本回退时从 npm 下载" }
+            }
+            catch {
+                # 新版本已经装好并验过了，这里失败不回滚新版本，但要如实说明
+                # 缓存没轮换成功以及旧安装还占在哪里。
+                if (-not $Quiet) {
+                    Write-Warn2 "上一版本未能放入本机回退缓存，旧安装仍在 $backupDir：$($_.Exception.Message)"
+                }
+            }
         }
-        catch {
-            # 删不掉不是失败：新版本已经装好并验过了，只是多占几百 MB。
+        else {
+            if (-not $Quiet) { Write-Note '正在删除临时安装备份…' }
+            try {
+                Remove-Item $backupDir -Recurse -Force -ErrorAction Stop
+                if (-not $Quiet) { Write-Ok '已删除临时安装备份，磁盘空间已释放' }
+            }
+            catch {
+                # 删不掉不是失败：新版本已经装好并验过了，只是多占几百 MB。
+                if (-not $Quiet) {
+                    Write-Warn2 "临时安装备份未能删除，可手动删除：$backupDir"
+                }
+            }
+        }
+    }
+
+    if ($oldCacheStash -and (Test-Path -LiteralPath $oldCacheStash)) {
+        if ($isSwitch -and $backedUp -and -not $cacheRotated) {
             if (-not $Quiet) {
-                Write-Warn2 "旧版本备份未能删除，可手动删除：$backupDir"
+                Write-Warn2 "上一版缓存未能完成轮换；更老的缓存暂未删除，仍在 $oldCacheStash"
+            }
+        }
+        else {
+            try {
+                Remove-Item -LiteralPath $oldCacheStash -Recurse -Force -ErrorAction Stop
+            }
+            catch {
+                if (-not $Quiet) {
+                    Write-Warn2 "更老的版本缓存未能删除，仍在 $oldCacheStash：$($_.Exception.Message)"
+                }
             }
         }
     }
@@ -1944,146 +2201,6 @@ function Get-ListeningMap {
     return $map
 }
 
-function Get-DshInstanceRegistryPath {
-    <#
-        实例登记文件放在用户数据目录下（不是启动器目录），
-        这样多个实例目录共用同一份登记，互相看得见。
-    #>
-    $base = $env:DSH_HOME
-    if ([string]::IsNullOrWhiteSpace($base)) { $base = Join-Path $env:USERPROFILE '.dsh' }
-    return (Join-Path $base 'launcher-instances.json')
-}
-
-function Get-DshInstanceRegistry {
-    <#
-        读实例登记表：我们启动过的 dsh web 的 PID、端口、目录。
-
-        为什么需要它：判断「这个 PID 是不是 DSH」最准的是命令行，但命令行
-        依赖 CIM，某些环境下拿不到。自己启动的实例有记录，查表即可，
-        不需要任何系统接口。
-
-        读失败一律返回空数组，不影响主流程。
-    #>
-    $path = Get-DshInstanceRegistryPath
-    if (-not (Test-Path $path)) { return @() }
-
-    try {
-        $raw = Read-TextShared -Path $path
-        if ([string]::IsNullOrWhiteSpace($raw)) { return @() }
-        $data = $raw | ConvertFrom-Json
-        return @($data)
-    }
-    catch { return @() }
-}
-
-function Save-DshInstanceRegistry {
-    <#
-        写实例登记表，顺便清掉已经不存在的 PID。
-        进程被杀后残留的记录会让下次判断出错，所以每次写入都做一次清理。
-
-        注意不能给 $Entries 加 [Parameter(Mandatory)]：Mandatory 对集合类型
-        会拒绝空集合，而「停掉最后一个实例」时传进来的正好是空数组，
-        会抛 "无法将自变量绑定到参数 'Entries'，因为它是空集合"。
-        空数组在这里是合法输入，表示「一条都不剩」。
-    #>
-    param([array]$Entries = @())
-
-    $path = Get-DshInstanceRegistryPath
-    $listening = Get-ListeningMap
-
-    $alive = @()
-    foreach ($e in @($Entries)) {
-        if (-not $e) { continue }
-        $pid_ = 0
-        if ($e.PSObject.Properties.Name -contains 'ProcessId') { $pid_ = [int]$e.ProcessId }
-        if ($pid_ -le 0) { continue }
-
-        # 存活判定用「是否还在监听端口」，不用 Get-Process。
-        #
-        # 原因：实测在受限环境里 Get-Process -Id 对明明活着的进程会返回
-        # 空（进程还在监听端口，Get-Process 却查不到），拿它判生死会把
-        # 正在跑的实例误删。端口监听表来自 netstat，与进程 API 无关，可靠。
-        #
-        # 刚登记的条目给一个宽限期：进程刚起来可能还没开始监听，
-        # 这时不能判死。
-        $startedAt = $null
-        if ($e.PSObject.Properties.Name -contains 'StartedAt') {
-            try { $startedAt = [datetime]::Parse([string]$e.StartedAt) } catch { $startedAt = $null }
-        }
-        $isFresh = $startedAt -and ((Get-Date) - $startedAt).TotalSeconds -lt 60
-
-        $port = 0
-        if ($e.PSObject.Properties.Name -contains 'Port') { $port = [int]$e.Port }
-
-        # 三种情况都保留：
-        #   1. 端口还由这个 PID 监听（活着）
-        #   2. 刚登记不久（可能还没开始监听）
-        #   3. 端口根本没人监听，但也无法确认它死了 —— 宁可多留一条，
-        #      下次启动时 Register-DshInstance 会按 PID 覆盖，不会堆积。
-        # 只有「端口被别的 PID 占着」才能确定这个实例已经不在了。
-        $portTakenByOther = ($port -gt 0) -and $listening.ContainsKey($port) -and ($listening[$port] -ne $pid_)
-        $stillListening = ($port -gt 0) -and $listening.ContainsKey($port) -and ($listening[$port] -eq $pid_)
-
-        if ($stillListening -or $isFresh -or (-not $portTakenByOther)) { $alive += $e }
-    }
-
-    try {
-        $dir = Split-Path $path -Parent
-        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-        if ($alive.Count -eq 0) {
-            Remove-Item $path -Force -ErrorAction SilentlyContinue
-        }
-        else {
-            ConvertTo-Json -InputObject @($alive) -Depth 5 | Set-Content -Path $path -Encoding UTF8
-        }
-    }
-    catch { }
-}
-
-function Register-DshInstance {
-    <#
-        启动成功后登记一个实例。
-
-        #>
-    param(
-        [Parameter(Mandatory)][int]$ProcessId,
-        [Parameter(Mandatory)][int]$Port,
-        # 参数名不能叫 Home：$HOME 是只读自动变量，变量名不区分大小写，
-        # 绑定 -Home 会直接报 "Cannot overwrite variable Home"。
-        [string]$LauncherHome = '',
-        [string]$DshHome = '',
-        # 绑定的局域网地址；空串表示只监听回环。
-        [string]$LanAddress = '',
-        # 是否以 HTTPS 启动。状态脚本据此显示协议，不能一律猜 http。
-        [bool]$UseTls = $false
-    )
-
-    $entries = @(Get-DshInstanceRegistry | Where-Object { $_.ProcessId -ne $ProcessId })
-    $entries += [pscustomobject]@{
-        ProcessId  = $ProcessId
-        Port       = $Port
-        Home       = $LauncherHome
-        DshHome    = $DshHome
-        LanAddress = $LanAddress
-        UseTls     = $UseTls
-        StartedAt  = (Get-Date).ToString('o')
-    }
-    Save-DshInstanceRegistry -Entries $entries
-}
-
-function Unregister-DshInstance {
-    <#
-        停止成功后移除登记。
-    #>
-    param([Parameter(Mandatory)][int]$ProcessId)
-
-    # 移除后可能一条都不剩，$entries 会是空数组。
-    # Save-DshInstanceRegistry 的参数已不是 Mandatory，接受空数组
-    # （语义是「一条都不剩」，会删掉登记文件）。
-    $entries = @(Get-DshInstanceRegistry | Where-Object { $_.ProcessId -ne $ProcessId })
-    Save-DshInstanceRegistry -Entries $entries
-}
-
 function Get-ProcessCommandLine {
     <#
         取进程命令行，用来判断它是不是 DSH。
@@ -2112,46 +2229,41 @@ function Get-ProcessCommandLine {
 function Test-DshCommandLine {
     <#
         命令行是否属于一个 dsh web 实例。
-        同时要求出现 dsh 标识与 web/bin.js 入口，避免把 dsh 的其它子命令
-        或恰好名字里带 dsh 的程序当成服务进程。
+        必须同时出现 DSH 包的 lib\bin.js 入口和紧随其后的 web 子命令。
+        不能只查关键字 dsh / web：插件路径（例如
+        dsh-mobile-plugin\lib\sidecar-facade-worker.cjs，或 profiles\web）
+        也含这些词，会把插件子进程误认成独立实例。
     #>
     param([string]$CommandLine)
 
     if ([string]::IsNullOrWhiteSpace($CommandLine)) { return $false }
-    return ($CommandLine -match 'dsh' -and $CommandLine -match '(web|lib[\\/]bin\.js|@deepseek-ai[\\/]dsh)')
+    return ($CommandLine -match '(?i)(?:^|\s)"?[^"]*?@deepseek-ai[\\/]dsh[\\/]lib[\\/]bin\.js"?\s+web(?:\s|$)')
 }
 
-function Get-DshInstances {
+function Get-DshOwnedServices {
     <#
-        枚举本机所有正在运行的 DSH Web 实例。
+        找出当前启动器 runtime 启动的 DSH Web 服务。
 
-        多开之后同时可能有好几个，所以这里返回列表而不是单个。
-        每个实例带上端口、PID、命令行，调用方据此显示和终止。
+        单实例模式下正常情况下结果只有 0 或 1 个。仍按列表返回，是为了
+        升级前由旧版多开留下的服务也能被状态查询和停止命令收尾。
+
+        只认命令行里明确出现当前 runtime 的可执行入口，且子命令是 web；
+        不依赖全局登记表，也不把插件的内部监听端口当成新实例。
     #>
     $map = Get-ListeningMap
     if ($map.Count -eq 0) { return @() }
 
-    # 我们启动过的实例有记录，优先用它判断归属。
-    # 这条路径不依赖 CIM/命令行，在受限环境里也能认出自己的实例。
-    $registry = Get-DshInstanceRegistry
-
-    $instances = @()
+    $binPath = Get-DshBinPath
+    $services = @()
     $seen = @{}
 
     foreach ($port in ($map.Keys | Sort-Object)) {
-        $procId = $map[$port]
-        if ($seen.ContainsKey($procId)) {
-            # 同一个进程监听多个端口（DSH 会开 inspector 端口），
-            # 归并到主实例上，只把端口追加进去。
-            $existing = $instances | Where-Object { $_.ProcessId -eq $procId } | Select-Object -First 1
-            if ($existing) { $existing.Ports += $port }
-            continue
-        }
+        $procId = [int]$map[$port]
+        if ($seen.ContainsKey($procId)) { continue }
 
         $cmdLine = Get-ProcessCommandLine -ProcessId $procId
-        $registered = $registry | Where-Object { $_.ProcessId -eq $procId } | Select-Object -First 1
-        $isDsh = (Test-DshCommandLine -CommandLine $cmdLine) -or [bool]$registered
-        if (-not $isDsh) { continue }
+        if (-not (Test-DshCommandLine -CommandLine $cmdLine)) { continue }
+        if ($cmdLine.IndexOf($binPath, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
 
         $seen[$procId] = $true
         $name = ''
@@ -2166,40 +2278,58 @@ function Get-DshInstances {
         }
         catch { }
 
-        # 登记表里可能记着这个实例绑定的局域网地址（空串=只监听回环）。
-        # 从 netstat 拿不到绑定地址的真实语义（0.0.0.0 与具体 IP 都显示在
-        # 对外地址那一列的不同位置），所以以启动时的登记为准。
+        # 主端口以启动参数为准：同一个进程还会监听 inspector、插件 RPC 等
+        # 内部端口，不能把 netstat 里碰到的第一个或全部端口当成业务端口。
+        $mainPort = $port
+        $portMatch = [regex]::Match($cmdLine, '(?i)(?:^|\s)--port\s+"?(\d+)"?(?:\s|$)')
+        if ($portMatch.Success) { $mainPort = [int]$portMatch.Groups[1].Value }
+
+        # 局域网绑定地址和 TLS 都从实际启动参数读取，不再依赖外部登记。
         $lanAddress = ''
-        if ($registered -and (Test-HasProperty $registered 'LanAddress')) {
-            $lanAddress = [string]$registered.LanAddress
+        $hostMatch = [regex]::Match($cmdLine, '(?i)(?:^|\s)--host\s+(?:"([^"]+)"|(\S+))')
+        if ($hostMatch.Success) {
+            if ($hostMatch.Groups[1].Success) { $lanAddress = $hostMatch.Groups[1].Value }
+            else { $lanAddress = $hostMatch.Groups[2].Value }
         }
+        $useTls = ($cmdLine -match '(?i)(?:^|\s)--tls-cert(?:\s|$)')
 
-        # 同理，协议也只能以启动时的登记为准：netstat 看不出 TLS。
-        # 老登记项没有这个字段，按 HTTP 处理（那时的默认）。
-        $useTls = $false
-        if ($registered -and (Test-HasProperty $registered 'UseTls')) {
-            $useTls = [bool]$registered.UseTls
-        }
-
-        $instances += [pscustomobject]@{
-            ProcessId   = $procId
-            Name        = $name
-            Ports       = @($port)
-            Port        = $port
+        $services += [pscustomobject]@{
+            ProcessId  = $procId
+            Name       = $name
+            Port       = $mainPort
             CommandLine = $cmdLine
-            Home        = if ($registered) { $registered.Home } else { '' }
-            Registered  = [bool]$registered
-            LanAddress  = $lanAddress
-            UseTls      = $useTls
-            # 给调用方直接可用的协议字符串，省得每处都写三元判断。
-            Scheme      = if ($useTls) { 'https' } else { 'http' }
-            StartTime   = $startTime
-            MemoryMb    = $memoryMb
-            IsDsh       = $true
+            LanAddress = $lanAddress
+            UseTls     = $useTls
+            Scheme     = if ($useTls) { 'https' } else { 'http' }
+            StartTime  = $startTime
+            MemoryMb   = $memoryMb
         }
     }
 
-    return @($instances | Sort-Object -Property Port)
+    return @($services | Sort-Object -Property Port)
+}
+
+function Get-DshServiceUrl {
+    <#
+        从最近一次 dsh-web 启动日志中取回带 token 的访问地址。
+        只用于“服务已在运行，再次按 S”时复用已有服务；日志文件只有启动
+        成功并打印过 URL 才会有匹配项。
+    #>
+    param([Parameter(Mandatory)]$Service)
+
+    $dir = $script:DshLauncher.LogDir
+    if (-not (Test-Path -LiteralPath $dir)) { return '' }
+
+    $logs = @(Get-ChildItem -LiteralPath $dir -File -Filter 'dsh-web-*.log' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^dsh-web-\d{8}-\d{6}\.log$' } |
+        Sort-Object LastWriteTime -Descending)
+
+    foreach ($log in $logs) {
+        $text = Read-TextShared -Path $log.FullName
+        $match = [regex]::Match($text, 'dsh web:\s*(https?://\S+)')
+        if ($match.Success) { return $match.Groups[1].Value }
+    }
+    return ''
 }
 
 function Get-PortOwner {
@@ -2246,40 +2376,23 @@ function Test-PortFree {
     finally { if ($client) { $client.Close() } }
 }
 
-function Find-FreePort {
-    <#
-        从起始端口往后找第一个空闲端口，用于多开。
-        找到 $MaxTries 个都还占着就放弃，避免无限循环。
-    #>
-    param(
-        [Parameter(Mandatory)][int]$StartPort,
-        [int]$MaxTries = 20
-    )
-
-    for ($i = 0; $i -lt $MaxTries; $i++) {
-        $candidate = $StartPort + $i
-        if (Test-PortFree -Port $candidate) { return $candidate }
-    }
-
-    return 0
-}
-
 function Stop-DshProcess {
     <#
-        按 PID 精确终止一个 DSH 实例。
+        按 PID 精确终止当前启动器 runtime 启动的 DSH Web 服务。
 
-        多开之后不能再「按端口停」——同一个端口可能属于任意一个实例，
-        而且终止一个不该影响其他实例。这里只认 PID。
+        不接受“只要路径里有 dsh/web 就杀”：命令行入口必须是当前 runtime
+        的 @deepseek-ai/dsh/lib/bin.js 且子命令是 web。插件 sidecar 即使
+        由 DSH 派生、也监听自己的内部端口，也不会被当成可停目标。
     #>
     param([Parameter(Mandatory)][int]$ProcessId)
 
-    # 两条路证明它确实是我们的实例，任一成立即可：
-    #   1. 命令行里带 dsh web 标识（需要 CIM）
-    #   2. 是我们自己登记过的 PID（不需要任何系统接口）
     $cmdLine = Get-ProcessCommandLine -ProcessId $ProcessId
-    $registered = @(Get-DshInstanceRegistry | Where-Object { $_.ProcessId -eq $ProcessId }).Count -gt 0
-    if (-not (Test-DshCommandLine -CommandLine $cmdLine) -and -not $registered) {
-        throw "PID $ProcessId 看起来不是 DSH 进程，已停止操作以免误杀。"
+    if (-not (Test-DshCommandLine -CommandLine $cmdLine)) {
+        throw "PID $ProcessId 不是由 dsh web 启动的服务，已停止操作以免误杀。"
+    }
+    $binPath = Get-DshBinPath
+    if ($cmdLine.IndexOf($binPath, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
+        throw "PID $ProcessId 不属于当前启动器目录的 runtime，已停止操作以免误杀。"
     }
 
     try {
@@ -2288,11 +2401,6 @@ function Stop-DshProcess {
     catch {
         throw "无法停止 PID $ProcessId：$($_.Exception.Message)"
     }
-
-    # 从登记表里移除，避免残留记录影响下次判断。
-    # 这一步失败不能影响「停止成功」的判定——进程已经停了，登记表只是
-    # 辅助信息，下次写入时会自然清理掉。
-    try { Unregister-DshInstance -ProcessId $ProcessId } catch { }
 
     # 等进程真正消失。
     # 判据同样不用 Get-Process（受限环境下对活进程也可能返回空），
@@ -2601,7 +2709,6 @@ function Start-DshWebServer {
         [Parameter(Mandatory)][string]$BinPath,
         [Parameter(Mandatory)][int]$Port,
         [Parameter(Mandatory)][string]$Workspace,
-        [string]$DshHome = '',
         # 要绑定的本机网卡地址；空串 = 不传 --host（默认回环）。
         [string]$HostAddress = '',
         # TLS：给出这两个路径就启用 HTTPS，空串 = 纯 HTTP。
@@ -2660,17 +2767,11 @@ function Start-DshWebServer {
     }
 
     # Start-Process 没法给子进程单独设环境变量，但子进程会继承父进程的。
-    # 这里临时改本进程的 DSH_HOME / DSHW_TRUSTED_HOSTS，启动后立刻还原，效果一样且不碰
+    # 这里临时改本进程的 DSHW_TRUSTED_HOSTS，启动后立刻还原，效果一样且不碰
     # BeginOutputReadLine（那个在 5.1 下会让进程静默退出，见 CONTRIBUTING）。
-    $previousDshHome = $env:DSH_HOME
-    $hadPreviousDshHome = Test-Path Env:\DSH_HOME
     $previousTrusted = $env:DSHW_TRUSTED_HOSTS
     $hadPreviousTrusted = Test-Path Env:\DSHW_TRUSTED_HOSTS
     try {
-        if (-not [string]::IsNullOrWhiteSpace($DshHome)) {
-            $env:DSH_HOME = $DshHome
-        }
-
         if (-not [string]::IsNullOrWhiteSpace($HostAddress)) {
             # 两种形式都声明：带端口的（插件的权威比对用 host:port）
             # 和不带端口的（只比对 hostname 的路径用）。
@@ -2683,9 +2784,6 @@ function Start-DshWebServer {
         $process = Start-Process @startArgs
     }
     finally {
-        if ($hadPreviousDshHome) { $env:DSH_HOME = $previousDshHome }
-        else { Remove-Item Env:\DSH_HOME -ErrorAction SilentlyContinue }
-
         if ($hadPreviousTrusted) { $env:DSHW_TRUSTED_HOSTS = $previousTrusted }
         else { Remove-Item Env:\DSHW_TRUSTED_HOSTS -ErrorAction SilentlyContinue }
     }
@@ -3628,111 +3726,6 @@ function Invoke-TlsMenu {
     }
 }
 
-function Get-DshHomeChoices {
-    <#
-        算出可用的数据目录策略。
-
-        DSH 自己的规则是：显式配置 > $DSH_HOME > ~\.dsh。
-        多开时用户可能希望每个实例用独立的会话/插件配置，也可能希望共用，
-        所以两种都提供，启动时让用户选。
-    #>
-    $shared = Join-Path $env:USERPROFILE '.dsh'
-    $isolated = Join-Path $script:DshLauncher.Home '.dsh'
-
-    return @(
-        [pscustomobject]@{
-            Key   = 'S'
-            Mode  = 'shared'
-            Label = '共用'
-            Path  = $shared
-            Desc  = '所有实例共享会话与插件配置（默认）'
-        },
-        [pscustomobject]@{
-            Key   = 'I'
-            Mode  = 'isolated'
-            Label = '独立'
-            Path  = $isolated
-            Desc  = "只给当前目录用，适合多开做隔离测试"
-        }
-    )
-}
-
-function Select-DshHome {
-    <#
-        决定这次启动用哪个数据目录。返回选中的路径；
-        空串表示不设 DSH_HOME，交给 DSH 自己决定（即共用 ~\.dsh）。
-
-        -Mode 由 start-dsh.ps1 的 -DataDir 传入，给出就不问，直接照办：
-          shared    共用（返回空串）
-          isolated  用本目录的 .dsh
-          空        没指定，走下面的自动判断
-
-        自动判断只在**实例目录**（dsh-launcher-a … -z）里询问。
-
-        为什么不把「已经有别的实例在跑」也当成询问条件（v1.3.1 及以前是）：
-        很多人的主目录实例是常驻的（DSH 本身就靠它跑着），于是每一次 S / L
-        启动都会弹一次「[S] 共用 / [I] 独立」，用户想按一次 L 就完事，
-        却必须再按一次 S 才能继续——反而像是 L 没生效。
-        共用数据目录本来就是默认且安全的选择，不该在常驻场景反复打断。
-        想给某个实例指定独立数据目录时，用 -DataDir isolated 明确说出来。
-    #>
-    param(
-        [switch]$Yes,
-        [ValidateSet('', 'shared', 'isolated')][string]$Mode = ''
-    )
-
-    if ($Mode -eq 'shared') { return '' }
-    if ($Mode -eq 'isolated') {
-        $isolated = Join-Path $script:DshLauncher.Home '.dsh'
-        if (-not (Test-Path $isolated)) {
-            New-Item -ItemType Directory -Path $isolated -Force | Out-Null
-        }
-        return $isolated
-    }
-
-    if ($Yes -or -not (Test-InteractiveConsole)) { return '' }
-
-    $choices = Get-DshHomeChoices
-
-    # 只有在实例目录里才问：那种目录本身就是为多开隔离准备的，
-    # 问一句值得。主目录一律静默走共用，保证 S / L 都只按一次。
-    $isInstanceDir = ((Split-Path $script:DshLauncher.Home -Leaf) -match '-[a-z]$')
-    if (-not $isInstanceDir) { return '' }
-
-    Write-Host ''
-    Write-Host '  数据目录' -ForegroundColor Cyan
-    Write-Host ''
-    foreach ($c in $choices) {
-        Write-Host ("    [{0}]  {1}：{2}" -f $c.Key, $c.Label, $c.Path) -ForegroundColor White
-        Write-Host ("         {0}" -f $c.Desc) -ForegroundColor DarkGray
-    }
-    Write-Host ''
-    Write-Host '    按字母键选择，[回车] 用共用' -ForegroundColor DarkGray
-
-    while ($true) {
-        $choice = Read-MenuKey -Prompt '  请按键：'
-        Write-Host ''
-
-        if ([string]::IsNullOrEmpty($choice)) { return '' }
-
-        foreach ($c in $choices) {
-            if ($choice -eq $c.Key) {
-                if ($c.Mode -eq 'isolated') {
-                    if (-not (Test-Path $c.Path)) {
-                        New-Item -ItemType Directory -Path $c.Path -Force | Out-Null
-                    }
-                    Write-Ok "使用独立数据目录 $($c.Path)"
-                    return $c.Path
-                }
-                Write-Ok '使用共用数据目录'
-                return ''
-            }
-        }
-
-        Write-Warn2 "无效选项：$choice（可用 S / I）"
-    }
-}
-
 function Open-DshUrl {
     param([Parameter(Mandatory)][string]$Url)
 
@@ -3752,69 +3745,9 @@ function Open-DshUrl {
 
 function Test-LauncherAtRecommendedHome {
     <#
-        当前是不是在推荐位置运行。
-
-        “推荐位置”现在是一个家族：dsh-launcher、dsh-launcher-a …
-        dsh-launcher-z，用于多开。只要在这个家族里就不再迁移。
+        当前是不是在推荐位置运行。只认唯一的主目录，不再认实例后缀。
     #>
-    $home_ = $script:DshLauncher.Home
-    if (Test-SamePath $home_ $script:DshLauncher.RecommendedHome) { return $true }
-
-    $parent = Split-Path $script:DshLauncher.RecommendedHome -Parent
-    if (-not (Test-SamePath (Split-Path $home_ -Parent) $parent)) { return $false }
-
-    return ((Split-Path $home_ -Leaf) -match '^dsh-launcher(-[a-z])?$')
-}
-
-function Get-ExistingLauncherHomes {
-    <#
-        列出文档目录下所有已存在的启动器目录（含 -a … -z 后缀）。
-        用于目录冲突时让用户选择“用现有的”还是“新建一个”。
-    #>
-    $parent = Split-Path $script:DshLauncher.RecommendedHome -Parent
-    if (-not (Test-Path $parent)) { return @() }
-
-    $result = @()
-    try {
-        foreach ($dir in [System.IO.Directory]::GetDirectories($parent)) {
-            $leaf = Split-Path $dir -Leaf
-            if ($leaf -notmatch '^dsh-launcher(-[a-z])?$') { continue }
-            if (-not (Test-Path (Join-Path $dir 'dsh-common.ps1'))) { continue }
-
-            $ver = ''
-            try {
-                $text = [System.IO.File]::ReadAllText((Join-Path $dir 'dsh-common.ps1'), [System.Text.Encoding]::UTF8)
-                $m = [regex]::Match($text, "Version\s*=\s*'([0-9]+\.[0-9]+\.[0-9]+[^']*)'")
-                if ($m.Success) { $ver = $m.Groups[1].Value }
-            }
-            catch { }
-
-            $hasRuntime = Test-Path (Join-Path $dir 'runtime\node_modules\@deepseek-ai\dsh\package.json')
-            $result += [pscustomobject]@{
-                Path       = $dir
-                Name       = $leaf
-                Version    = $ver
-                HasRuntime = $hasRuntime
-            }
-        }
-    }
-    catch { }
-
-    return @($result | Sort-Object -Property Name)
-}
-
-function Get-NextLauncherHome {
-    <#
-        找一个还没被占用的实例目录名：dsh-launcher-a、-b … -z。
-        全占了返回空串，由调用方决定怎么办。
-    #>
-    $parent = Split-Path $script:DshLauncher.RecommendedHome -Parent
-    for ($code = 97; $code -le 122; $code++) {
-        $suffix = [string][char]$code
-        $candidate = Join-Path $parent ("dsh-launcher-$suffix")
-        if (-not (Test-Path $candidate)) { return $candidate }
-    }
-    return ''
+    return (Test-SamePath $script:DshLauncher.Home $script:DshLauncher.RecommendedHome)
 }
 
 function Copy-LauncherFiles {
@@ -3856,17 +3789,18 @@ function Select-LauncherHome {
     <#
         决定这次从哪个目录跑。
 
-        场景（用户要的多开）：
-          * 已经在 dsh-launcher / dsh-launcher-x 里 -> 就地不动。
-          * 目标目录不存在 -> 直接建过去。
-          * 目标已存在 -> 问用户：用现有的更新，还是新建 dsh-launcher-a/b/... 装一个。
+        单实例规则：
+          * 已经在 dsh-launcher 里 -> 就地不动。
+          * 目标不存在 -> 搬过去。
+          * 目标已存在 -> 自动沿用脚本版本较高的一份；主目录脚本较旧时
+            用当前脚本更新它。runtime、state.json 和用户数据始终保留。
 
         返回值：
           [pscustomobject]@{ Path; Action; Cleanup }
           Path 为空表示放弃迁移，就地继续。
-          Action: none / moved / reuse / new
+          Action: none / moved / reuse
     #>
-    param([switch]$Quiet, [switch]$Yes)
+    param([switch]$Quiet)
 
     $result = [pscustomobject]@{ Path = ''; Action = 'none'; Cleanup = $false }
 
@@ -3903,121 +3837,49 @@ function Select-LauncherHome {
         }
     }
 
-    # ----- 目标已存在：让用户选 -----
-    $existing = Get-ExistingLauncherHomes
-    $primaryInfo = $existing | Where-Object { Test-SamePath $_.Path $primary } | Select-Object -First 1
-    $primaryVersion = if ($primaryInfo) { $primaryInfo.Version } else { '' }
-
-    if (-not $Quiet) {
-        Write-Host ''
-        Write-Host '  检测到已有启动器目录' -ForegroundColor Cyan
-        Write-Host ''
-        foreach ($e in $existing) {
-            $mark = if (Test-SamePath $e.Path $primary) { '（主目录）' } else { '' }
-            $rt = if ($e.HasRuntime) { '已装 DSH' } else { '未装 DSH' }
-            $verText = if ($e.Version) { $e.Version } else { '?' }
-            Write-Host ("    {0,-18} v{1,-10} {2} {3}" -f $e.Name, $verText, $rt, $mark) -ForegroundColor White
-        }
-        Write-Host ''
+    # ----- 目标已存在：按版本决定沿用还是就地更新，不再询问建新实例 -----
+    $primaryVersion = ''
+    try {
+        $text = [System.IO.File]::ReadAllText((Join-Path $primary 'dsh-common.ps1'), [System.Text.Encoding]::UTF8)
+        $m = [regex]::Match($text, "Version\s*=\s*'([0-9]+\.[0-9]+\.[0-9]+[^']*)'")
+        if ($m.Success) { $primaryVersion = $m.Groups[1].Value }
     }
+    catch { }
 
-    # -Yes 或非交互时按默认走：目标版本不低就用它，否则覆盖。
-    if ($Yes -or -not (Test-InteractiveConsole)) {
-        $cmp = if ($primaryVersion) { Compare-Semver $primaryVersion $script:DshLauncher.Version } else { -1 }
-        if ($cmp -ge 0) {
-            if (-not $Quiet) { Write-Ok "沿用现有目录（v$primaryVersion）" }
-            $result.Path = $primary
-            $result.Action = 'reuse'
-            return $result
-        }
-        try {
-            $n = Copy-LauncherFiles -Source $source -Target $primary
-            if ($n -gt 0 -and (Test-LauncherHomeUsable -Path $primary)) {
-                if (-not $Quiet) { Write-Ok "已用当前版本覆盖 $n 个脚本文件" }
-                $result.Path = $primary
-                $result.Action = 'moved'
-                $result.Cleanup = $true
-            }
-        }
-        catch {
-            if (-not $Quiet) { Write-Warn2 "覆盖失败，就地继续：$($_.Exception.Message)" }
-        }
+    $keepExisting = $false
+    if ($primaryVersion) {
+        try { $keepExisting = ((Compare-Semver $primaryVersion $script:DshLauncher.Version) -ge 0) } catch { }
+    }
+    if ($keepExisting) {
+        if (-not $Quiet) { Write-Ok "沿用现有目录（v$primaryVersion）" }
+        $result.Path = $primary
+        $result.Action = 'reuse'
         return $result
     }
 
-    Write-Host '    [U] 用现有目录更新    [N] 新建实例目录    [Q] 取消迁移' -ForegroundColor DarkGray
-    Write-Host ''
-
-    while ($true) {
-        $choice = Read-MenuKey -Prompt '  请按键：'
-        Write-Host ''
-        if ([string]::IsNullOrEmpty($choice)) { return $result }
-
-        if ($choice -eq 'Q') {
-            Write-Note '已取消迁移，就地继续。'
-            return $result
-        }
-
-        if ($choice -eq 'U') {
-            $cmp = if ($primaryVersion) { Compare-Semver $primaryVersion $script:DshLauncher.Version } else { -1 }
-            if ($cmp -ge 0) {
-                Write-Ok "沿用现有目录（v$primaryVersion，不低于当前）"
-                $result.Path = $primary
-                $result.Action = 'reuse'
-                return $result
-            }
-            try {
-                $n = Copy-LauncherFiles -Source $source -Target $primary
-                if ($n -gt 0 -and (Test-LauncherHomeUsable -Path $primary)) {
-                    Write-Ok "已更新 $n 个脚本文件到现有目录"
-                    $result.Path = $primary
-                    $result.Action = 'moved'
-                    $result.Cleanup = $true
-                }
-                else {
-                    Write-Warn2 '更新未完成，就地继续'
-                }
-            }
-            catch { Write-Warn2 "更新失败：$($_.Exception.Message)" }
-            return $result
-        }
-
-        if ($choice -eq 'N') {
-            $newHome = Get-NextLauncherHome
-            if (-not $newHome) {
-                Write-Warn2 'dsh-launcher-a 到 -z 都被占用了，无法再新建'
-                continue
-            }
-            try {
-                $n = Copy-LauncherFiles -Source $source -Target $newHome
-                if ($n -eq 0 -or -not (Test-LauncherHomeUsable -Path $newHome)) {
-                    Write-Warn2 '新建目录未完成，就地继续'
-                    return $result
-                }
-                Write-Ok "已新建实例目录 $(Split-Path $newHome -Leaf)"
-                $result.Path = $newHome
-                $result.Action = 'new'
-                $result.Cleanup = $true
-            }
-            catch { Write-Warn2 "新建失败：$($_.Exception.Message)" }
-            return $result
-        }
-
-        Write-Warn2 "无效选项：$choice（可用 U / N / Q）"
+    if (-not $Quiet) {
+        $label = if ($primaryVersion) { "v$primaryVersion" } else { '未知版本' }
+        Write-Note "现有目录脚本版本较旧（$label），更新到 $($script:DshLauncher.Version)"
     }
+    try {
+        $n = Copy-LauncherFiles -Source $source -Target $primary
+        if ($n -gt 0 -and (Test-LauncherHomeUsable -Path $primary)) {
+            if (-not $Quiet) { Write-Ok "已用当前版本覆盖 $n 个脚本文件" }
+            $result.Path = $primary
+            $result.Action = 'moved'
+            $result.Cleanup = $true
+        }
+    }
+    catch {
+        if (-not $Quiet) { Write-Warn2 "覆盖失败，就地继续：$($_.Exception.Message)" }
+    }
+    return $result
 }
 
 function Get-DesktopShortcutName {
     <#
-        快捷方式名字。
-
-        主目录（dsh-launcher）用「DSH 工具箱」；实例目录（-a…-z）带后缀，
-        否则多开时几个目录会抢同一个 .lnk，最后一个覆盖前面所有的。
+        桌面快捷方式名字。启动器只有一个主目录，不再使用实例后缀。
     #>
-    $leaf = Split-Path $script:DshLauncher.Home -Leaf
-    if ($leaf -match '^dsh-launcher-([a-z])$') {
-        return "$($script:DshLauncher.ShortcutName) ($($Matches[1]))"
-    }
     return $script:DshLauncher.ShortcutName
 }
 
@@ -4133,7 +3995,7 @@ function Unblock-LauncherFiles {
 
 function Invoke-LauncherRelocate {
     <#
-        迁移入口：需要的话把启动器搬到 文档\dsh-launcher（或 -a…-z 实例目录），
+        迁移入口：需要的话把启动器搬到唯一的 文档\dsh-launcher 目录，
         然后在**同一个进程里**接续执行，不中断。
 
         为什么可以原地接续而不是重启：dot-source 时 $PSScriptRoot 指向被加载
@@ -4147,12 +4009,9 @@ function Invoke-LauncherRelocate {
         返回 $true 表示「路径已切换，调用方应当**继续**执行」（不是退出）。
         返回 $false 表示没搬家，照常继续。
     #>
-    param(
-        [switch]$Quiet,
-        [switch]$Yes
-    )
+    param([switch]$Quiet)
 
-    $decision = Select-LauncherHome -Quiet:$Quiet -Yes:$Yes
+    $decision = Select-LauncherHome -Quiet:$Quiet
     if (-not $decision.Path) { return $false }
 
     $target = $decision.Path
