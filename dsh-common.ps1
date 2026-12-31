@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 <#
     dsh-common.ps1
     DSH 一键启动 / 更新脚本的公共函数库。由 start-dsh.ps1 与 update-dsh.ps1 dot-source 引用。
@@ -25,6 +25,11 @@ $script:__updateCheck = $null
 # Select-DshVersion 的返回状态：用来区分「没有更新的版本」和「用户主动取消」，
 # 这两种情况都返回 $null，但提示语完全不同。
 $script:LastSelectHadNewer = $true
+
+# DSH 版本清单（package.json）的进程内缓存。菜单每次重画、启动检查、状态
+# 查询都会问一次当前版本，这里记住「文件最后写入时间 -> 版本号」，
+# 时间没变就直接用缓存，不读盘。
+$script:__versionCache = @{}
 
 # ---------------------------------------------------------------------------
 # 路径与默认值
@@ -70,7 +75,7 @@ $script:DshLauncher = [pscustomobject]@{
     RecommendedHome = $script:RecommendedHome
 
     # 启动器自身的信息（与 DSH 版本无关）。
-    Version = '2.0.0'
+    Version = '2.1.0'
     # 历史列表记住多少个"以前用过的版本"供回退。每个只占一行 JSON，
     # 留 10 个足够覆盖一次不满意的大更新，又不至于把 state.json 撑大。
     # 注意：这里只记版本号，不保留每个版本的安装文件。本机只缓存紧邻
@@ -114,19 +119,42 @@ function Read-TextShared {
 
 function Write-NewText {
     <#
-        从已打开的日志文件读取 Position 之后的新增字节并回显，返回新的读取位置。
-        以字节偏移增量读取，避免长任务中反复重读整个文件；只输出完整的行，
-        把末尾未写完的半行留在下次读取，避免打印出被截断的内容。
+        回显日志新增的完整行（进度条模式下 npm 输出的增量显示）。
+        读取逻辑在 Get-NewCompleteLines，这里只负责打印。
     #>
     param(
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][long]$Position
     )
 
-    if (-not (Test-Path $Path)) { return $Position }
+    $result = Get-NewCompleteLines -Path $Path -Position $Position
+    if ($result.Text) {
+        foreach ($line in ($result.Text -split "`r?`n")) {
+            $trimmed = $line.Trim()
+            if ($trimmed) { Write-Note $trimmed }
+        }
+    }
+    return $result.Position
+}
+
+function Get-NewCompleteLines {
+    <#
+        从日志文件读取 Position 之后的完整行，返回文本与新读取位置。
+        以字节偏移增量读取，避免长任务中反复重读整个文件；只返回完整的行，
+        把末尾未写完的半行留在下次读取，避免打印出被截断的内容。
+
+        Write-NewText（回显）与 Start-DshWebServer（增量找 URL）共用这条
+        读取路径：后者以前每 400 ms 把整个日志从头读一遍，而 DSH 启动阶段
+        的输出可达几十 MB，等于把同一份文件反复读了上百次。
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][long]$Position
+    )
+
+    if (-not (Test-Path $Path)) { return [pscustomobject]@{ Text = ''; Position = $Position } }
 
     $stream = $null
-    $reader = $null
     try {
         $stream = [System.IO.File]::Open(
             $Path,
@@ -135,36 +163,31 @@ function Write-NewText {
             [System.IO.FileShare]::ReadWrite
         )
 
-        if ($stream.Length -le $Position) { return $Position }
+        if ($stream.Length -le $Position) { return [pscustomobject]@{ Text = ''; Position = $Position } }
 
         $stream.Seek($Position, [System.IO.SeekOrigin]::Begin) | Out-Null
         $buffer = New-Object byte[] ($stream.Length - $Position)
         $read = $stream.Read($buffer, 0, $buffer.Length)
-        if ($read -le 0) { return $Position }
+        if ($read -le 0) { return [pscustomobject]@{ Text = ''; Position = $Position } }
 
         $chunk = [System.Text.Encoding]::UTF8.GetString($buffer, 0, $read)
         $lastNewline = $chunk.LastIndexOf("`n")
         if ($lastNewline -lt 0) {
             # 没有完整行，等待下一次读取。
-            return $Position
+            return [pscustomobject]@{ Text = ''; Position = $Position }
         }
 
         $complete = $chunk.Substring(0, $lastNewline + 1)
-        foreach ($line in ($complete -split "`r?`n")) {
-            $trimmed = $line.Trim()
-            if ($trimmed) { Write-Note $trimmed }
-        }
 
         # 只用完整部分的字节数推进位置，半行留给下次。
         $consumed = [System.Text.Encoding]::UTF8.GetByteCount($complete)
-        return ($Position + $consumed)
+        return [pscustomobject]@{ Text = $complete; Position = ($Position + $consumed) }
     }
     catch {
-        return $Position
+        return [pscustomobject]@{ Text = ''; Position = $Position }
     }
     finally {
-        if ($reader) { $reader.Dispose() }
-        elseif ($stream) { $stream.Dispose() }
+        if ($stream) { $stream.Dispose() }
     }
 }
 
@@ -1324,12 +1347,28 @@ function Get-DshBinPath {
 function Get-DshRuntimeVersionAt {
     <#
         读取某个 npm prefix（runtime 或上一版缓存）里实际装着的 DSH 版本。
+
+        进程内缓存：重复读盘没有必要——先只取清单文件的最后写入时间
+        （元数据查询，几乎零成本），没变就直接返回缓存；变了（更新/回退
+        换过安装）才重新读盘解析。
     #>
     param([Parameter(Mandatory)][string]$Root)
 
     $manifest = Join-Path $Root 'node_modules\@deepseek-ai\dsh\package.json'
     if (-not (Test-Path -LiteralPath $manifest)) { return $null }
-    try { return ((Get-Content -LiteralPath $manifest -Raw -Encoding UTF8) | ConvertFrom-Json).version } catch { return $null }
+
+    $stamp = $null
+    try { $stamp = (Get-Item -LiteralPath $manifest -ErrorAction Stop).LastWriteTimeUtc.Ticks } catch { return $null }
+
+    if ($script:__versionCache.ContainsKey($manifest)) {
+        $cached = $script:__versionCache[$manifest]
+        if ($cached.Stamp -eq $stamp) { return $cached.Version }
+    }
+
+    try { $version = [string](((Get-Content -LiteralPath $manifest -Raw -Encoding UTF8) | ConvertFrom-Json).version) } catch { return $null }
+
+    $script:__versionCache[$manifest] = [pscustomobject]@{ Stamp = $stamp; Version = $version }
+    return $version
 }
 
 function Get-InstalledDshVersion {
@@ -2314,6 +2353,10 @@ function Get-DshServiceUrl {
         从最近一次 dsh-web 启动日志中取回带 token 的访问地址。
         只用于“服务已在运行，再次按 S”时复用已有服务；日志文件只有启动
         成功并打印过 URL 才会有匹配项。
+
+        只看最近 5 份日志，且每份只读开头 128 KB——「dsh web:」横幅一定
+        写在文件最前面。以前这里会把 logs 目录里的每份历史日志从头读到尾，
+        日志一多就是一次纯粹的磁盘大读取。
     #>
     param([Parameter(Mandatory)]$Service)
 
@@ -2322,14 +2365,48 @@ function Get-DshServiceUrl {
 
     $logs = @(Get-ChildItem -LiteralPath $dir -File -Filter 'dsh-web-*.log' -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -match '^dsh-web-\d{8}-\d{6}\.log$' } |
-        Sort-Object LastWriteTime -Descending)
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 5)
 
     foreach ($log in $logs) {
-        $text = Read-TextShared -Path $log.FullName
+        $text = Read-TextHeadShared -Path $log.FullName -MaxBytes 128KB
         $match = [regex]::Match($text, 'dsh web:\s*(https?://\S+)')
         if ($match.Success) { return $match.Groups[1].Value }
     }
     return ''
+}
+
+function Read-TextHeadShared {
+    <#
+        只读文件开头的若干字节（共享读，允许别的进程同时写着这个文件）。
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [int]$MaxBytes = 128KB
+    )
+
+    if (-not (Test-Path $Path)) { return '' }
+
+    $stream = $null
+    try {
+        $stream = [System.IO.File]::Open(
+            $Path,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            [System.IO.FileShare]::ReadWrite
+        )
+        $len = [int][Math]::Min($stream.Length, $MaxBytes)
+        if ($len -le 0) { return '' }
+
+        $buffer = New-Object byte[] $len
+        $read = $stream.Read($buffer, 0, $len)
+        if ($read -le 0) { return '' }
+        return [System.Text.Encoding]::UTF8.GetString($buffer, 0, $read)
+    }
+    catch { return '' }
+    finally {
+        if ($stream) { $stream.Dispose() }
+    }
 }
 
 function Get-PortOwner {
@@ -2792,18 +2869,30 @@ function Start-DshWebServer {
 
     $url = $null
     $deadline = (Get-Date).AddSeconds($WaitSeconds)
+    # 增量扫描：每轮只读日志新增的完整行，不在轮询里反复重读整个文件
+    # （DSH 启动输出可达几十 MB，整读会放大成百次的磁盘读）。
+    $scanPos = 0L
 
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 400
 
-        if (Test-Path $stdoutLog) {
-            $text = Read-TextShared -Path $stdoutLog
+        $scanned = Get-NewCompleteLines -Path $stdoutLog -Position $scanPos
+        if ($scanned.Text) {
+            $scanPos = $scanned.Position
             # https? 都要认：启用 TLS 后 dsh 打印的是 https://…
-            $match = [regex]::Match($text, 'dsh web:\s*(https?://\S+)')
+            $match = [regex]::Match($scanned.Text, 'dsh web:\s*(https?://\S+)')
             if ($match.Success) { $url = $match.Groups[1].Value; break }
         }
 
         if ($process.HasExited) { break }
+    }
+
+    if (-not $url) {
+        # 兜底：URL 可能落在增量扫描的间隙里（比如进程刚退出、最后一行
+        # 后面没有更多输出），下结论前把整个日志完整读一遍再找一次。
+        $finalText = Read-TextShared -Path $stdoutLog
+        $finalMatch = [regex]::Match($finalText, 'dsh web:\s*(https?://\S+)')
+        if ($finalMatch.Success) { $url = $finalMatch.Groups[1].Value }
     }
 
     if (-not $url) {
@@ -2839,6 +2928,219 @@ function Start-DshWebServer {
         Process    = $process
         StdoutLog  = $stdoutLog
         StderrLog  = $stderrLog
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 进程锁定（keep-alive 守护）
+# ---------------------------------------------------------------------------
+#
+# 「进程锁定」：启动完成后，启动它的这个窗口留在原地盯着 DSH 进程；
+# 服务意外退出就按本次启动用的同一组参数（端口 / 绑定地址 / TLS / 工作区）
+# 自动拉起，并且不打开浏览器——新拉起的实例 token 会换，新地址直接打印
+# 在窗口里。窗口一关监视就结束；服务本身是分离进程，不受影响。
+#
+# 检测必须便宜：主判据用 Get-Process 看 PID 还在不在（纯内存查询，不产生
+# 磁盘读），要跑一次 netstat 的端口监听核查只作为每 30 秒一次的背巡——
+# 兜住「进程还在但端口已经没了」的僵死情况，也顺带认领外部重启的新 PID。
+
+function Select-KeepAliveEnabled {
+    <#
+        决定这次启动是否启用进程锁定。
+
+        返回 Enabled（是否启用）与 Authoritative（这个选择是否来自用户的
+        明确意愿）。只有 Authoritative 的结果才写进 state.json：
+          * -KeepAlive / -NoKeepAlive 显式给出 -> 照办并记录；
+          * 交互控制台 -> 问一句，默认沿用上次的选择；
+          * 脚本/计划任务（-Yes 或非交互）且没给开关 -> 不启用也不记录，
+            免得自动化流程被一个不会退出的监视循环卡住。
+    #>
+    param(
+        [switch]$KeepAlive,
+        [switch]$NoKeepAlive,
+        [switch]$Yes
+    )
+
+    if ($NoKeepAlive) { return [pscustomobject]@{ Enabled = $false; Authoritative = $true } }
+    if ($KeepAlive)   { return [pscustomobject]@{ Enabled = $true;  Authoritative = $true } }
+
+    $default = $false
+    $state = Get-DshState
+    if ($state -and (Test-HasProperty $state 'keepAlive')) { $default = [bool]$state.keepAlive }
+
+    if ($Yes -or -not (Test-InteractiveConsole)) {
+        return [pscustomobject]@{ Enabled = $false; Authoritative = $false }
+    }
+
+    Write-Host ''
+    Write-Host '  进程锁定' -ForegroundColor Cyan
+    Write-Host ''
+    Write-Host '    启用后本窗口会一直监视 DSH 进程：服务意外退出（崩溃、被误杀）时' -ForegroundColor DarkGray
+    Write-Host '    按本次启动的设置自动拉起，不自动打开浏览器。' -ForegroundColor DarkGray
+    Write-Host '    监视期间请保持本窗口开启；按 Q 随时结束监视（服务继续运行）。' -ForegroundColor DarkGray
+    Write-Host ''
+
+    $hint = if ($default) { 'Y' } else { 'N' }
+    $answer = Read-ConfirmKey -Prompt '  是否启用进程锁定？' -Default $hint
+    return [pscustomobject]@{ Enabled = ($answer -eq 'Y'); Authoritative = $true }
+}
+
+function Test-ProcessAlive {
+    <#
+        进程是否还在。Get-Process 是纯内存查询，适合放进周期检测里反复调用。
+    #>
+    param([Parameter(Mandatory)][int]$ProcessId)
+
+    try {
+        $null = Get-Process -Id $ProcessId -ErrorAction Stop
+        return $true
+    }
+    catch { return $false }
+}
+
+function Write-KeepAliveStatusLine {
+    <#
+        监视期的单行原地刷新状态。规矩与 Write-VolumeLine 相同：
+        宽度按显示列数算、整行补满覆盖上一帧、绝不折行。
+    #>
+    param(
+        [Parameter(Mandatory)][timespan]$Elapsed,
+        [int]$Restarts = 0
+    )
+
+    $width = Get-ConsoleDisplayWidth
+    $limit = [Math]::Max(20, $width - 1)
+    $ts = $Elapsed.ToString('hh\:mm\:ss')
+
+    $candidates = @(
+        ("  锁定监视中  已运行 {0}  自动拉起 {1} 次  按 Q 结束监视（服务继续运行）" -f $ts, $Restarts),
+        ("  锁定监视中  已运行 {0}  自动拉起 {1} 次  按 Q 结束监视" -f $ts, $Restarts),
+        ("  锁定监视中  已运行 {0}" -f $ts)
+    )
+
+    $line = $candidates[$candidates.Count - 1]
+    foreach ($candidate in $candidates) {
+        if ((Measure-DisplayWidth -Text $candidate) -le $limit) { $line = $candidate; break }
+    }
+
+    $pad = [Math]::Max(0, $limit - (Measure-DisplayWidth -Text $line))
+    Write-Host ("`r" + $line + (' ' * $pad)) -NoNewline -ForegroundColor DarkGray
+}
+
+function Invoke-DshKeepAliveWatch {
+    <#
+        进程锁定监视循环。只活在启动它的这个控制台里，不注册任何系统组件。
+
+        拉起策略：
+          * 发现进程退出，或连续两次端口背巡都查不到监听 -> 等端口释放，
+            按原参数重新 Start-DshWebServer；不打开浏览器，新的带 token
+            地址直接打印（token 每次启动都会换，旧地址作废）。
+          * 连续 $MaxConsecutiveFailures 次拉起失败就停止监视——多半是
+            配置或端口出了需要人看的问题，无脑重试只会刷屏。
+          * 按 Q 结束监视，服务继续运行。
+    #>
+    param(
+        # Start-DshWebServer 的参数（BinPath/Port/Workspace/HostAddress/TLS/WaitSeconds）。
+        [Parameter(Mandatory)][hashtable]$LaunchArgs,
+        [Parameter(Mandatory)][int]$Port,
+        # 刚启动（或复用）的服务 PID，监视从它开始；0 表示未知，靠端口背巡认领。
+        [int]$ServiceId = 0,
+        [int]$PollSeconds = 5,
+        [int]$MaxConsecutiveFailures = 3
+    )
+
+    $restarts = 0
+    $failures = 0
+    $portMissStreak = 0
+    $currentPid = [int]$ServiceId
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastPollMs = -1.0
+    $lastPortMs = -1.0
+
+    Write-Note ('监视间隔 {0} 秒，端口核查 30 秒一次；关掉本窗口即结束监视（服务继续运行）' -f $PollSeconds)
+    Write-Host ''
+
+    while ($true) {
+        Start-Sleep -Milliseconds 400
+
+        # 退出键：随时可按，服务不受影响。
+        if (Test-CancelKeyPressed -Key 'Q') {
+            Clear-VolumeLine
+            Write-Host ''
+            Write-Note '已结束进程锁定监视，服务继续运行'
+            return [pscustomobject]@{ Restarts = $restarts; EndedBy = 'user' }
+        }
+
+        $nowMs = $sw.Elapsed.TotalMilliseconds
+        $doPoll = ($lastPollMs -lt 0) -or (($nowMs - $lastPollMs) -ge ($PollSeconds * 1000))
+        $doPort = ($lastPortMs -lt 0) -or (($nowMs - $lastPortMs) -ge 30000)
+
+        if (-not $doPoll -and -not $doPort) {
+            Write-KeepAliveStatusLine -Elapsed $sw.Elapsed -Restarts $restarts
+            continue
+        }
+
+        $dead = $false
+        if ($doPoll) {
+            $lastPollMs = $nowMs
+            # 主判据：进程还在不在。
+            if ($currentPid -gt 0 -and -not (Test-ProcessAlive -ProcessId $currentPid)) { $dead = $true }
+        }
+
+        if ($doPort) {
+            $lastPortMs = $nowMs
+            try { $map = Get-ListeningMap } catch { $map = @{} }
+            if ($map.ContainsKey($Port)) {
+                $portMissStreak = 0
+                # 端口被别人接手（例如用户在别处重启过服务）：认领新 PID 继续盯。
+                $portPid = [int]$map[$Port]
+                if ($portPid -ne $currentPid) { $currentPid = $portPid; $dead = $false }
+            }
+            else {
+                # netstat 偶发失败会返回空表，连续两次查不到才认定端口没了。
+                $portMissStreak++
+                if ($portMissStreak -ge 2) { $dead = $true }
+            }
+        }
+
+        if (-not $dead) {
+            Write-KeepAliveStatusLine -Elapsed $sw.Elapsed -Restarts $restarts
+            continue
+        }
+
+        # ---- 需要拉起 ------------------------------------------------------
+        Clear-VolumeLine
+        Write-Host ''
+        Write-Step "检测到 DSH 服务退出，按原设置自动拉起（端口 $Port）"
+
+        # 端口可能还处在释放过程中，最多等 10 秒。
+        for ($i = 0; $i -lt 20; $i++) {
+            if (Test-PortFree -Port $Port) { break }
+            Start-Sleep -Milliseconds 500
+        }
+
+        try {
+            $launch = Start-DshWebServer @LaunchArgs
+            $restarts++
+            $failures = 0
+            $portMissStreak = 0
+            $currentPid = [int]$launch.ServiceId
+            # 给新进程留出绑定时间：端口核查与进程检测的计时都从现在起算，
+            # 避免刚拉起就被判成「端口没人听」再触发一次。
+            $lastPortMs = $sw.Elapsed.TotalMilliseconds
+            $lastPollMs = $lastPortMs
+            Write-Ok "已自动拉起 (PID $($launch.ServiceId))"
+            Write-Note "新地址（token 已更换，旧地址作废）: $($launch.Url)"
+        }
+        catch {
+            $failures++
+            Write-Fail "自动拉起失败（第 $failures 次）：$($_.Exception.Message)"
+            if ($failures -ge $MaxConsecutiveFailures) {
+                Write-Warn2 "连续 $failures 次拉起失败，停止监视。请查看 logs 目录下的 dsh-web-*.log。"
+                return [pscustomobject]@{ Restarts = $restarts; EndedBy = 'failures' }
+            }
+            Write-Note "稍后自动重试（最多再试 $($MaxConsecutiveFailures - $failures) 次）"
+        }
     }
 }
 

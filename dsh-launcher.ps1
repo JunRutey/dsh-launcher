@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 <#
 .SYNOPSIS
     DSH 工具箱：交互式菜单，按单个字母直接执行，无需回车。
@@ -79,14 +79,25 @@ function Invoke-DshAction {
     return $code
 }
 
-function Show-Menu {
-    # 先取一次状态，把关键信息显示在菜单顶部。
-    $version = Get-InstalledDshVersion
+# 菜单快照缓存：每次按键之后菜单都会重画一遍，重画要跑 netstat、CIM，
+# 还要读证书和 state.json。单次只要几十毫秒，但按键频繁时全是重复功，
+# 还会表现成莫名的磁盘/CPU 活动。缓存 3 秒；执行过菜单操作后强制重取。
+$script:__menuSnapshot = $null
+
+function Get-MenuSnapshot {
+    param([switch]$Force)
+
+    if (-not $Force -and $script:__menuSnapshot) {
+        if (((Get-Date) - $script:__menuSnapshot.At).TotalSeconds -lt 3) {
+            return $script:__menuSnapshot
+        }
+    }
+
     $services = @(Get-DshOwnedServices)
 
-    $versionText = if ($version) { $version } else { '未安装' }
-
     # 单实例：显示当前服务或未运行；旧版多开遗留的多个服务只作兼容提示。
+    # 服务一行在没服务时要再查一次默认端口的占用者（又一次 netstat），
+    # 所以这行文案也一并放进快照，重画时直接用。
     if ($services.Count -eq 0) {
         $owner = Get-PortOwner -Port $script:DshLauncher.DefaultPort
         $serviceText = if (-not $owner) { '未运行' } else { "端口被 $($owner.Name) 占用" }
@@ -98,6 +109,33 @@ function Show-Menu {
         $serviceText = "旧版遗留 $($services.Count) 个服务（可按 P 一并停止）"
     }
 
+    $script:__menuSnapshot = [pscustomobject]@{
+        At          = Get-Date
+        Version     = Get-InstalledDshVersion
+        Services    = $services
+        ServiceText = $serviceText
+        History     = @(Get-DshVersionHistory)
+        TlsInfo     = Get-DshTlsMenuStatus
+        State       = Get-DshState
+    }
+    return $script:__menuSnapshot
+}
+
+function Show-Menu {
+    param([switch]$Force)
+
+    # 先取一次状态，把关键信息显示在菜单顶部。
+    $snapshot = Get-MenuSnapshot -Force:$Force
+    $version = $snapshot.Version
+    $serviceText = $snapshot.ServiceText
+
+    $versionText = if ($version) { $version } else { '未安装' }
+
+    # 进程锁定：state.json 里的记忆值，显示的是下次启动会采用的默认选择。
+    $keepAliveOn = ($snapshot.State -and
+        (Test-HasProperty $snapshot.State 'keepAlive') -and
+        ([bool]$snapshot.State.keepAlive))
+
     $homeText = Split-Path $script:DshLauncher.Home -Leaf
 
     Write-Host ''
@@ -107,11 +145,14 @@ function Show-Menu {
     Write-Host ''
     Write-Host "    版本  $versionText" -ForegroundColor Gray
     Write-Host "    服务  $serviceText" -ForegroundColor Gray
+    if ($keepAliveOn) {
+        Write-Host '    锁定  已启用（服务意外退出时自动拉起）' -ForegroundColor Gray
+    }
     Write-Host "    目录  $homeText" -ForegroundColor Gray
 
     # HTTPS 状态放在菜单顶部：录音能不能用全看这一项，
     # 而它又不像"有没有在跑"那样一目了然。
-    $tlsInfo = Get-DshTlsMenuStatus
+    $tlsInfo = $snapshot.TlsInfo
     if ($tlsInfo) {
         Write-Host "    HTTPS $($tlsInfo.Text)" -ForegroundColor $tlsInfo.Color
     }
@@ -123,7 +164,7 @@ function Show-Menu {
 
     # 刚更新完、还没验证是否合意时，用户最需要知道的是"还能退回去"。
     # 只读 state.json，不联网。
-    $history = @(Get-DshVersionHistory)
+    $history = @($snapshot.History)
     if ($history.Count -gt 0) {
         $preview = @($history | Select-Object -First 2) -join '、'
         if ($history.Count -gt 2) { $preview += " 等 $($history.Count) 个" }
@@ -216,8 +257,10 @@ catch {
 }
 
 # 交互循环
+$forceSnapshot = $false
 while ($true) {
-    Show-Menu
+    Show-Menu -Force:$forceSnapshot
+    $forceSnapshot = $false
 
     # 单键输入，不需要回车。
     $choice = Read-MenuKey -Prompt '  请按键：'
@@ -257,6 +300,8 @@ while ($true) {
 
     # 执行完一屏操作后停一下，便于看清结果。
     if ($choice -in @('S', 'L', 'T', 'U', 'R', 'P', 'H', 'C')) {
+        # 刚执行过操作（启动/停止/更新…），菜单状态必然变了，强制重取快照。
+        $forceSnapshot = $true
         Wait-AnyKey -Prompt '按任意键返回菜单…'
     }
 }

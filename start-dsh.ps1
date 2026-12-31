@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 <#
 .SYNOPSIS
     一键启动 DSH Web UI，并自动用浏览器打开带 token 的界面。
@@ -38,6 +38,13 @@
     用纯 HTTP 启动，不生成也不信任任何证书。
     此时通过局域网地址访问将无法录音（127.0.0.1 除外）。
 
+.PARAMETER KeepAlive
+    启用进程锁定：启动后本窗口持续监视 DSH 进程，服务意外退出时按本次
+    启动的设置自动拉起（不打开浏览器），按 Q 结束监视。显式给出时不再询问。
+
+.PARAMETER NoKeepAlive
+    跳过进程锁定（也不再询问）。
+
 .PARAMETER Install
     强制重装当前记录的版本（修复用）。
 
@@ -68,6 +75,8 @@ param(
     [string]$LanHost = '',
     [switch]$Tls,
     [switch]$NoTls,
+    [switch]$KeepAlive,
+    [switch]$NoKeepAlive,
     [switch]$Install,
     [switch]$Yes,
     [int]$WaitSeconds = 90
@@ -120,6 +129,14 @@ try {
         }
         Write-Host ''
 
+        # ----- 进程锁定：复用分支同样可开 -----------------------------------
+        # 服务已在运行时启用锁定，监视的就是现有进程；它退出后按它当时用的
+        # 参数（端口 / 绑定地址 / TLS）拉起。
+        $keepAliveChoice = Select-KeepAliveEnabled -KeepAlive:$KeepAlive -NoKeepAlive:$NoKeepAlive -Yes:$Yes
+        if ($keepAliveChoice.Authoritative) {
+            Save-DshStateExtra -Extra @{ keepAlive = [bool]$keepAliveChoice.Enabled }
+        }
+
         if ($NoBrowser) {
             Write-Note '已跳过打开浏览器（-NoBrowser）'
         }
@@ -127,6 +144,29 @@ try {
             Write-Step '打开浏览器'
             if (Open-DshUrl -Url $existingUrl) { Write-Ok '已在默认浏览器中打开' }
             else { Write-Warn2 '请手动复制上面的地址到浏览器' }
+        }
+
+        if ($keepAliveChoice.Enabled) {
+            $watchLaunch = @{
+                BinPath     = (Get-DshBinPath)
+                Port        = $existing.Port
+                Workspace   = $script:DshLauncher.DefaultWorkspace
+                HostAddress = [string]$existing.LanAddress
+                WaitSeconds = 90
+            }
+            if ($existing.UseTls) {
+                $tlsPaths = Get-DshTlsPaths
+                if ((Test-Path $tlsPaths.ServerCrt) -and (Test-Path $tlsPaths.ServerKey)) {
+                    $watchLaunch['TlsCertPath'] = $tlsPaths.ServerCrt
+                    $watchLaunch['TlsKeyPath']  = $tlsPaths.ServerKey
+                }
+                else {
+                    Write-Warn2 'TLS 证书文件缺失，自动拉起时会退回 HTTP'
+                }
+            }
+            Write-Host ''
+            Write-Step '进程锁定'
+            $null = Invoke-DshKeepAliveWatch -Port $existing.Port -ServiceId $existing.ProcessId -LaunchArgs $watchLaunch
         }
 
         Write-Host ''
@@ -247,6 +287,22 @@ try {
         Write-Note '仅本机访问（127.0.0.1）'
     }
 
+    # ----- 进程锁定 -------------------------------------------------------
+    # 放在连接方式/访问地址都定了之后：锁定要记住的就是「这一组完整设置」，
+    # 意外拉起时原样重放，不再重新询问。
+    Write-Step '进程锁定'
+    $keepAliveChoice = Select-KeepAliveEnabled -KeepAlive:$KeepAlive -NoKeepAlive:$NoKeepAlive -Yes:$Yes
+    if ($keepAliveChoice.Authoritative) {
+        Save-DshStateExtra -Extra @{ keepAlive = [bool]$keepAliveChoice.Enabled }
+    }
+    if ($keepAliveChoice.Enabled) {
+        Write-Ok '已启用：服务意外退出时自动拉起（不打开浏览器）'
+        Write-Note '启动完成后本窗口进入监视；按 Q 结束监视（服务继续运行）'
+    }
+    else {
+        Write-Note '未启用'
+    }
+
     # ----- 证书 -----------------------------------------------------------
     # 证书要覆盖「所有可能被访问的地址」，而不只是绑定的那一个：
     # 绑了局域网时本机也想用 127.0.0.1 打开，而 SAN 里没有它就会报警。
@@ -355,6 +411,25 @@ try {
     Write-Host ''
     Write-Note "停止服务: .\stop-dsh.ps1   或   Get-Process -Id $($launch.ServiceId) | Stop-Process -Force"
     Write-Note "查看日志: $($launch.StdoutLog)"
+
+    # ----- 进程锁定监视 ---------------------------------------------------
+    # 走到这里说明服务已经起来了；监视循环返回后脚本才结束。
+    if ($keepAliveChoice.Enabled) {
+        $watchLaunch = @{
+            BinPath     = $binPath
+            Port        = $Port
+            Workspace   = $Workspace
+            HostAddress = $lanAddress
+            WaitSeconds = $WaitSeconds
+        }
+        if ($tlsInfo) {
+            $watchLaunch['TlsCertPath'] = $tlsInfo.CertPath
+            $watchLaunch['TlsKeyPath']  = $tlsInfo.KeyPath
+        }
+        Write-Host ''
+        Write-Step '进程锁定监视'
+        $null = Invoke-DshKeepAliveWatch -Port $Port -ServiceId $launch.ServiceId -LaunchArgs $watchLaunch
+    }
 }
 catch {
     Write-Host ''
