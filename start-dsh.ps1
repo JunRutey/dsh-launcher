@@ -21,7 +21,7 @@
     只启动服务并打印 URL，不打开浏览器。
 
 .PARAMETER Lan
-    跳过「从哪里访问」的询问，直接挑一个本机局域网地址绑定。
+    跳过「是否开放局域网访问」的询问，直接挑一个本机局域网地址绑定。
     用于脚本/计划任务。不给时会列出「仅本机」和各个局域网地址让用户选。
 
 .PARAMETER LanHost
@@ -46,9 +46,13 @@
     跳过进程锁定（也不再询问）。
 
 .PARAMETER Admin
-    以管理员权限启动。当前不是管理员令牌时，弹一次 UAC 授权，
-    然后在新的管理员窗口里继续启动（启动、停止、进程锁定的监视
-    都在同一令牌下）。日常使用不需要管理员。
+    以管理员权限启动 DSH：当前不是管理员令牌时，弹一次 UAC 授权，
+    在新的管理员窗口里继续启动。显式给出时跳过「管理员权限」询问。
+    日常使用不需要管理员。
+
+.PARAMETER NoAdmin
+    以普通权限启动 DSH：管理员窗口里也会借用 explorer 的非提升令牌
+    启动服务。显式给出时跳过「管理员权限」询问。
 
 .PARAMETER Install
     强制重装当前记录的版本（修复用）。
@@ -83,6 +87,7 @@ param(
     [switch]$KeepAlive,
     [switch]$NoKeepAlive,
     [switch]$Admin,
+    [switch]$NoAdmin,
     [switch]$Install,
     [switch]$Yes,
     [int]$WaitSeconds = 90
@@ -94,13 +99,25 @@ if ($Port -le 0) { $Port = $script:DshLauncher.DefaultPort }
 if ([string]::IsNullOrWhiteSpace($Workspace)) { $Workspace = $script:DshLauncher.DefaultWorkspace }
 
 # ----- 管理员权限 ---------------------------------------------------------
-# -Admin 且当前未提权：以管理员身份重新运行本脚本。选整脚本提权而不是只给
-# node 进程提权，理由有三个：
-#   1. 只给 node 提权，每次启动和每次自动拉起都要单独弹一次 UAC；
-#   2. 普通权限的启动器无法停止提权的服务（拿不到终止句柄），stop-dsh.ps1
-#      会失效；
-#   3. 一次 UAC 之后，启动、停止、监视循环全部在同一令牌下，行为一致。
-if ($Admin -and -not (Test-IsElevated)) {
+# 每次启动先问一句（-Admin / -NoAdmin 显式指定时跳过询问，选择记入
+# state.json 的 runElevated，下次作为默认；脚本/计划任务不问不记录）：
+#   * 窗口非管理员 + 选 Y -> 弹一次 UAC，在新管理员窗口里继续启动。提权做
+#     在启动器层面：普通权限窗口无法停止提权的服务（拿不到终止句柄），
+#     stop-dsh.ps1 与进程锁定的自动拉起都会失效；一次 UAC 后所有操作
+#     在同一令牌下。
+#   * 窗口已是管理员 + 选 N -> 本窗口保持管理员，DSH 服务改用普通权限启动
+#     （借用 explorer 的非提升令牌派生子进程，见 Start-ProcessUnelevated）。
+#   * 脚本/计划任务（-Yes 或非交互）不问也不记录，按当前窗口令牌原样继承，
+#     绝不中途重开窗口打断自动化。
+$adminChoice = Select-AdminLaunch -Admin:$Admin -NoAdmin:$NoAdmin -Yes:$Yes
+if ($adminChoice.Authoritative) {
+    Save-DshStateExtra -Extra @{ runElevated = [bool]$adminChoice.Yes }
+}
+
+# 窗口是管理员、但这次要普通权限的 DSH：传给启动函数，改走非提升令牌。
+$runDeElevated = (-not $adminChoice.Yes) -and (Test-IsElevated)
+
+if ($adminChoice.Yes -and -not (Test-IsElevated)) {
     Write-Step '以管理员身份启动'
     $selfArgs = @('-ExecutionPolicy', 'Bypass', '-NoProfile', '-File', ('"{0}"' -f $PSCommandPath))
     foreach ($key in $PSCmdlet.MyInvocation.BoundParameters.Keys) {
@@ -205,6 +222,7 @@ try {
                     Write-Warn2 'TLS 证书文件缺失，自动拉起时会退回 HTTP'
                 }
             }
+            if ($runDeElevated) { $watchLaunch['DeElevated'] = $true }
             Write-Host ''
             Write-Step '进程锁定'
             $null = Invoke-DshKeepAliveWatch -Port $existing.Port -ServiceId $existing.ProcessId -LaunchArgs $watchLaunch
@@ -362,7 +380,7 @@ try {
             $tlsInfo = Initialize-DshTls -Hosts $tlsHosts -TrustCa
         }
         catch {
-            throw "准备 HTTPS 证书失败：$($_.Exception.Message)`n只想用 HTTP 时，启动时选「纯 HTTP」或加 -NoTls。"
+            throw "准备 HTTPS 证书失败：$($_.Exception.Message)`n只想用 HTTP 时，启动时「是否启用 HTTPS」选 N，或加 -NoTls。"
         }
 
         if (-not $tlsInfo.Trusted) {
@@ -392,6 +410,7 @@ try {
         $launchArgs['TlsCertPath'] = $tlsInfo.CertPath
         $launchArgs['TlsKeyPath'] = $tlsInfo.KeyPath
     }
+    if ($runDeElevated) { $launchArgs['DeElevated'] = $true }
     $launch = Start-DshWebServer @launchArgs
     Write-Ok "服务已就绪 (PID $($launch.ServiceId))"
 
@@ -467,6 +486,7 @@ try {
             $watchLaunch['TlsCertPath'] = $tlsInfo.CertPath
             $watchLaunch['TlsKeyPath']  = $tlsInfo.KeyPath
         }
+        if ($runDeElevated) { $watchLaunch['DeElevated'] = $true }
         Write-Host ''
         Write-Step '进程锁定监视'
         $null = Invoke-DshKeepAliveWatch -Port $Port -ServiceId $launch.ServiceId -LaunchArgs $watchLaunch

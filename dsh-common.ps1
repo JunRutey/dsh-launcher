@@ -75,7 +75,7 @@ $script:DshLauncher = [pscustomobject]@{
     RecommendedHome = $script:RecommendedHome
 
     # 启动器自身的信息（与 DSH 版本无关）。
-    Version = '2.2.0'
+    Version = '2.3.0'
     # 历史列表记住多少个"以前用过的版本"供回退。每个只占一行 JSON，
     # 留 10 个足够覆盖一次不满意的大更新，又不至于把 state.json 撑大。
     # 注意：这里只记版本号，不保留每个版本的安装文件。本机只缓存紧邻
@@ -2668,11 +2668,17 @@ function Show-AccessPrompt {
 
 function Select-AccessAddress {
     <#
-        启动时问一句「从哪里访问」，返回选中的 HostAddress（空串 = 仅本机）。
+        决定这次绑哪个地址，返回 HostAddress（空串 = 仅本机）。
 
         -LanHost 显式给了具体地址就照办，不问。
         -Lan 表示"别问，挑一个局域网地址"——脚本/计划任务和原来的 [L] 用它。
-        -Yes 或非交互控制台一律按默认走，不阻塞。
+
+        交互流程改成两步：
+          1. 「是否开放局域网访问？」Yes/No，N = 仅本机。这个选择刻意不
+             记忆（README 的约定：记成默认会让服务长期暴露在局域网上）。
+          2. 选 Y 且找到多个候选网卡时才列出地址挑一个——绑错网卡等于没开，
+             这一步省不掉；只有一个候选时直接用，不再打扰。
+        -Yes / 非交互控制台：不问，按仅本机走（与以前的默认一致）。
     #>
     param(
         [switch]$Lan,
@@ -2683,11 +2689,10 @@ function Select-AccessAddress {
 
     if (-not [string]::IsNullOrWhiteSpace($LanHost)) { return $LanHost.Trim() }
 
-    $choices = @(Get-AccessChoices -Https:$Https)
+    $lanChoices = @(@(Get-AccessChoices -Https:$Https) | Where-Object { $_.HostAddress })
 
     # -Lan：不问，直接用一个局域网地址；没有候选就退回回环。
     if ($Lan) {
-        $lanChoices = @($choices | Where-Object { $_.HostAddress })
         if ($lanChoices.Count -eq 0) {
             Write-Warn2 '没找到可用的局域网地址（可能没连网线也没连 Wi-Fi），仍用回环地址'
             return ''
@@ -2701,15 +2706,28 @@ function Select-AccessAddress {
         return (Show-AccessPrompt -Choices $lanChoices -AllowLoopback:$false)
     }
 
-    # 只有回环一项可选（没连网）时不必打断用户。
-    if ($choices.Count -eq 1) {
-        Write-Note '未找到局域网地址，只提供本机访问'
-        return ''
-    }
-
     if ($Yes -or -not (Test-InteractiveConsole)) { return '' }
 
-    return (Show-AccessPrompt -Choices $choices -AllowLoopback:$true)
+    Write-Host ''
+    Write-Host '  局域网访问' -ForegroundColor Cyan
+    Write-Host ''
+    Write-Host '    开放后同一局域网内的手机/电脑也能打开服务。' -ForegroundColor DarkGray
+    Write-Host '    这个选择只在本次启动生效，不会记住。' -ForegroundColor DarkGray
+    Write-Host ''
+
+    $answer = Read-ConfirmKey -Prompt '  是否开放局域网访问？' -Default 'N'
+    if ($answer -ne 'Y') { return '' }
+
+    if ($lanChoices.Count -eq 0) {
+        Write-Warn2 '没找到可用的局域网地址（可能没连网线也没连 Wi-Fi），仍用仅本机'
+        return ''
+    }
+    if ($lanChoices.Count -eq 1) {
+        Write-Note "局域网地址: $($lanChoices[0].HostAddress)（$($lanChoices[0].Desc.Split(' —')[0])）"
+        return $lanChoices[0].HostAddress
+    }
+    # 有多个候选网卡：绑错网卡等于没开，列出来挑一个。
+    return (Show-AccessPrompt -Choices $lanChoices -AllowLoopback:$false)
 }
 
 function Select-AccessScheme {
@@ -2752,28 +2770,15 @@ function Select-AccessScheme {
     Write-Host ''
     Write-Host '  连接方式' -ForegroundColor Cyan
     Write-Host ''
-    Write-Host '    [1]  HTTPS + 本地证书（推荐）' -ForegroundColor White
-    Write-Host '         浏览器视为安全连接，局域网设备也能录音/调用麦克风' -ForegroundColor DarkGray
-    Write-Host '         首次启用会把本启动器的本地 CA 加入当前用户的受信任根' -ForegroundColor DarkGray
-    Write-Host '         （Windows 会弹一次确认框，需要你点“是”）' -ForegroundColor DarkGray
-    Write-Host ''
-    Write-Host '    [2]  纯 HTTP' -ForegroundColor White
-    Write-Host '         不装任何证书；但通过局域网地址打开时浏览器不给麦克风，' -ForegroundColor DarkGray
-    Write-Host '         录音不可用（127.0.0.1 除外）' -ForegroundColor DarkGray
+    Write-Host '    HTTPS（推荐）：浏览器视为安全连接，局域网设备也能录音/调用麦克风。' -ForegroundColor DarkGray
+    Write-Host '    首次启用会把本启动器的本地 CA 加入当前用户的受信任根，' -ForegroundColor DarkGray
+    Write-Host '    Windows 会弹一次「安全警告」框，需要你点「是」。' -ForegroundColor DarkGray
+    Write-Host '    选 N 则纯 HTTP：不装任何证书，但局域网地址无法录音（127.0.0.1 除外）。' -ForegroundColor DarkGray
     Write-Host ''
 
-    $defaultKey = if ($defaultHttps) { '1' } else { '2' }
-    Write-Host "    按数字键选择，[回车] 用 $defaultKey" -ForegroundColor DarkGray
-
-    while ($true) {
-        $key = Read-MenuKey -Prompt '  请按键：'
-        Write-Host ''
-
-        if ([string]::IsNullOrEmpty($key)) { return $defaultHttps }
-        if ($key -eq '1') { return $true }
-        if ($key -eq '2') { return $false }
-        Write-Warn2 "无效选项：$key（可用 1-2）"
-    }
+    $hint = if ($defaultHttps) { 'Y' } else { 'N' }
+    $answer = Read-ConfirmKey -Prompt '  是否启用 HTTPS？' -Default $hint
+    return ($answer -eq 'Y')
 }
 
 function Start-DshWebServer {
@@ -2806,6 +2811,9 @@ function Start-DshWebServer {
         # 由 Initialize-DshTls 生成，这里只管把参数传给 dsh。
         [string]$TlsCertPath = '',
         [string]$TlsKeyPath = '',
+        # 以普通权限（非提升令牌）启动服务。只在管理员窗口里且用户选择了
+        # 普通权限时由调用方传入；普通窗口传了也无害（子进程本来就普通）。
+        [switch]$DeElevated,
         [int]$WaitSeconds = 90
     )
 
@@ -2857,26 +2865,53 @@ function Start-DshWebServer {
         PassThru         = $true
     }
 
-    # Start-Process 没法给子进程单独设环境变量，但子进程会继承父进程的。
-    # 这里临时改本进程的 DSHW_TRUSTED_HOSTS，启动后立刻还原，效果一样且不碰
-    # BeginOutputReadLine（那个在 5.1 下会让进程静默退出，见 CONTRIBUTING）。
-    $previousTrusted = $env:DSHW_TRUSTED_HOSTS
-    $hadPreviousTrusted = Test-Path Env:\DSHW_TRUSTED_HOSTS
-    try {
-        if (-not [string]::IsNullOrWhiteSpace($HostAddress)) {
-            # 两种形式都声明：带端口的（插件的权威比对用 host:port）
-            # 和不带端口的（只比对 hostname 的路径用）。
-            $declared = @("$HostAddress`:$Port", $HostAddress)
-            $existing = if ($hadPreviousTrusted -and $previousTrusted) { $previousTrusted.Trim() } else { '' }
-            $merged = if ($existing) { $existing + ',' + ($declared -join ',') } else { $declared -join ',' }
-            $env:DSHW_TRUSTED_HOSTS = $merged
-        }
-
-        $process = Start-Process @startArgs
+    # DSHW_TRUSTED_HOSTS：局域网绑定时要声明为受信 authority，否则页面能开
+    # 但所有 /api/* 一律 401/403。两种形式都声明：带端口的（插件的权威比对
+    # 用 host:port）和不带端口的（只比对 hostname 的路径用）。
+    #   * 普通启动：子进程继承父进程环境，临时改本进程变量、启动后还原。
+    #   * 普通权限启动（-DeElevated）：子进程环境块单独构造，变量直接并入。
+    $trustedHosts = ''
+    if (-not [string]::IsNullOrWhiteSpace($HostAddress)) {
+        $declared = @("$HostAddress`:$Port", $HostAddress)
+        $existingTrusted = [string]$env:DSHW_TRUSTED_HOSTS
+        $trustedHosts = if ($existingTrusted) { $existingTrusted.Trim() + ',' + ($declared -join ',') } else { $declared -join ',' }
     }
-    finally {
-        if ($hadPreviousTrusted) { $env:DSHW_TRUSTED_HOSTS = $previousTrusted }
-        else { Remove-Item Env:\DSHW_TRUSTED_HOSTS -ErrorAction SilentlyContinue }
+
+    $process = $null
+    if ($DeElevated) {
+        # 管理员窗口里以普通权限启动：借 explorer 的非提升令牌派生 cmd/node。
+        # 启动失败（找不到 explorer、令牌操作被策略拦截）时退回当前权限，
+        # 并明确说出来——权限变了不能默默吞掉。
+        Write-Note '以普通权限启动 DSH 服务（借用 explorer 的非提升令牌）'
+        try {
+            $extras = @{}
+            if ($trustedHosts) { $extras['DSHW_TRUSTED_HOSTS'] = $trustedHosts }
+            $deElevatedPid = Start-ProcessUnelevated `
+                -CommandLine ('"' + $env:ComSpec + '" ' + $cmdLine) `
+                -WorkingDirectory $Workspace `
+                -ExtraEnvironment $extras
+            try { $process = [System.Diagnostics.Process]::GetProcessById($deElevatedPid) } catch { $process = $null }
+        }
+        catch {
+            Write-Warn2 "以普通权限启动失败：$($_.Exception.Message)"
+            Write-Warn2 '改用当前窗口权限继续启动'
+            $process = Start-Process @startArgs
+        }
+    }
+    else {
+        # Start-Process 没法给子进程单独设环境变量，但子进程会继承父进程的。
+        # 这里临时改本进程的 DSHW_TRUSTED_HOSTS，启动后立刻还原，效果一样且不碰
+        # BeginOutputReadLine（那个在 5.1 下会让进程静默退出，见 CONTRIBUTING）。
+        $previousTrusted = $env:DSHW_TRUSTED_HOSTS
+        $hadPreviousTrusted = Test-Path Env:\DSHW_TRUSTED_HOSTS
+        try {
+            if ($trustedHosts) { $env:DSHW_TRUSTED_HOSTS = $trustedHosts }
+            $process = Start-Process @startArgs
+        }
+        finally {
+            if ($hadPreviousTrusted) { $env:DSHW_TRUSTED_HOSTS = $previousTrusted }
+            else { Remove-Item Env:\DSHW_TRUSTED_HOSTS -ErrorAction SilentlyContinue }
+        }
     }
 
     Write-Note "日志: $stdoutLog"
@@ -2898,7 +2933,7 @@ function Start-DshWebServer {
             if ($match.Success) { $url = $match.Groups[1].Value; break }
         }
 
-        if ($process.HasExited) { break }
+        if ($process -and $process.HasExited) { break }
     }
 
     if (-not $url) {
@@ -2917,7 +2952,7 @@ function Start-DshWebServer {
         if (-not $detail -and (Test-Path $stdoutLog)) {
             $detail = (Read-TextShared -Path $stdoutLog).Trim()
         }
-        $exited = if ($process.HasExited) { "（进程已退出，退出码 $($process.ExitCode)）" } else { '（进程仍在运行但未输出 URL）' }
+        $exited = if ($process -and $process.HasExited) { "（进程已退出，退出码 $($process.ExitCode)）" } else { '（进程仍在运行但未输出 URL）' }
         throw "启动 dsh web 失败 $exited`n$detail"
     }
 
@@ -2943,6 +2978,177 @@ function Start-DshWebServer {
         StdoutLog  = $stdoutLog
         StderrLog  = $stderrLog
     }
+}
+
+# ---------------------------------------------------------------------------
+# 管理员窗口里以普通权限启动子进程
+# ---------------------------------------------------------------------------
+#
+# 场景：启动器窗口以管理员运行、但用户选择了普通权限的 DSH 服务。子进程
+# 默认继承父进程的提升令牌，要用 CreateProcessWithTokenW 借一个非提升令牌
+# 来派生。令牌从 explorer.exe 借：它是用户登录 shell，一定以未提升令牌在跑，
+# 且和当前用户同属一个会话。
+
+function Initialize-DeElevateHelpers {
+    if ('DshDeElevate.Native' -as [type]) { return }
+
+    $cs = @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace DshDeElevate
+{
+    public static class Native
+    {
+        public static int LastError;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr h);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool OpenProcessToken(IntPtr hProcess, uint dwDesiredAccess, out IntPtr hToken);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool DuplicateTokenEx(IntPtr hExistingToken, uint dwDesiredAccess, IntPtr lpTokenAttributes, int impersonationLevel, int tokenType, out IntPtr phNewToken);
+
+        [DllImport("advapi32.dll", SetLastError = true, EntryPoint = "CreateProcessWithTokenW", CharSet = CharSet.Unicode)]
+        private static extern bool CreateProcessWithToken(IntPtr hToken, uint dwLogonFlags, string lpApplicationName, string lpCommandLine, uint dwCreationFlags, [MarshalAs(UnmanagedType.LPWStr)] string lpEnvironment, string lpCurrentDirectory, ref STARTUPINFO lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct STARTUPINFO
+        {
+            public uint cb;
+            public string lpReserved;
+            public string lpDesktop;
+            public string lpTitle;
+            public uint dwX;
+            public uint dwY;
+            public uint dwXSize;
+            public uint dwYSize;
+            public uint dwXCountChars;
+            public uint dwYCountChars;
+            public uint dwFillAttribute;
+            public uint dwFlags;
+            public ushort wShowWindow;
+            public ushort cbReserved2;
+            public IntPtr lpReserved2;
+            public IntPtr hStdInput;
+            public IntPtr hStdOutput;
+            public IntPtr hStdError;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PROCESS_INFORMATION
+        {
+            public IntPtr hProcess;
+            public IntPtr hThread;
+            public int dwProcessId;
+            public int dwThreadId;
+        }
+
+        private const uint TOKEN_ASSIGN_PRIMARY = 0x0001;
+        private const uint TOKEN_DUPLICATE = 0x0002;
+        private const uint TOKEN_IMPERSONATE = 0x0004;
+        private const uint TOKEN_QUERY = 0x0008;
+        private const uint PROCESS_QUERY_INFORMATION = 0x0400;
+        private const int SecurityImpersonation = 2;
+        private const int TokenPrimary = 1;
+        private const uint LOGON_WITH_PROFILE = 0x00000001;
+        private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+        private const uint STARTF_USESHOWWINDOW = 0x00000001;
+        private const ushort SW_HIDE = 0;
+
+        public static int LaunchUnelevated(int shellPid, string commandLine, string workingDirectory, string environmentBlock)
+        {
+            LastError = 0;
+            IntPtr shell = OpenProcess(PROCESS_QUERY_INFORMATION, false, shellPid);
+            if (shell == IntPtr.Zero) { LastError = Marshal.GetLastWin32Error(); return -1; }
+
+            IntPtr token = IntPtr.Zero;
+            IntPtr dup = IntPtr.Zero;
+            IntPtr procHandle = IntPtr.Zero;
+            IntPtr threadHandle = IntPtr.Zero;
+            try
+            {
+                if (!OpenProcessToken(shell, TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY, out token))
+                { LastError = Marshal.GetLastWin32Error(); return -1; }
+
+                if (!DuplicateTokenEx(token, TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_IMPERSONATE, IntPtr.Zero, SecurityImpersonation, TokenPrimary, out dup))
+                { LastError = Marshal.GetLastWin32Error(); return -1; }
+
+                var si = new STARTUPINFO();
+                si.cb = (uint)Marshal.SizeOf(typeof(STARTUPINFO));
+                si.dwFlags = STARTF_USESHOWWINDOW;
+                si.wShowWindow = SW_HIDE;
+
+                PROCESS_INFORMATION pi;
+                if (!CreateProcessWithToken(dup, LOGON_WITH_PROFILE, null, commandLine, CREATE_UNICODE_ENVIRONMENT, environmentBlock,
+                        string.IsNullOrEmpty(workingDirectory) ? null : workingDirectory, ref si, out pi))
+                { LastError = Marshal.GetLastWin32Error(); return -1; }
+
+                procHandle = pi.hProcess;
+                threadHandle = pi.hThread;
+                return pi.dwProcessId;
+            }
+            finally
+            {
+                if (procHandle != IntPtr.Zero) CloseHandle(procHandle);
+                if (threadHandle != IntPtr.Zero) CloseHandle(threadHandle);
+                if (dup != IntPtr.Zero) CloseHandle(dup);
+                if (token != IntPtr.Zero) CloseHandle(token);
+                CloseHandle(shell);
+            }
+        }
+    }
+}
+'@
+
+    Add-Type -TypeDefinition $cs -Language CSharp
+}
+
+function Start-ProcessUnelevated {
+    <#
+        以普通权限（非提升令牌）启动一个进程，返回子进程 PID。
+
+        令牌借自 explorer.exe：用户登录 shell 永远以未提升令牌运行。要求调用
+        方本身是管理员进程（CreateProcessWithTokenW 需要 SeIncreaseQuotaPrivilege），
+        普通窗口没有调用的必要——它的子进程本来就是普通权限。
+
+        -CommandLine 是完整命令行（第一个 token 是可执行文件）。
+        -ExtraEnvironment 合并进子进程环境块（默认继承当前进程的全部环境）。
+    #>
+    param(
+        [Parameter(Mandatory)][string]$CommandLine,
+        [string]$WorkingDirectory = '',
+        [hashtable]$ExtraEnvironment = @{}
+    )
+
+    Initialize-DeElevateHelpers
+
+    $shell = @(Get-Process -Name explorer -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if ($shell.Count -eq 0 -or -not $shell[0]) {
+        throw '找不到 explorer.exe（用户登录 shell），无法借用非提升令牌。'
+    }
+
+    # 环境块：UTF-16 的 "NAME=VALUE" 串，以单个 null 分隔、双 null 结尾。
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($entry in [System.Environment]::GetEnvironmentVariables().GetEnumerator()) {
+        if ($entry.Key -ieq 'DSHW_TRUSTED_HOSTS') { continue }   # 让额外变量接管
+        $lines.Add(('{0}={1}' -f $entry.Key, $entry.Value))
+    }
+    foreach ($key in $ExtraEnvironment.Keys) {
+        $lines.Add(('{0}={1}' -f $key, $ExtraEnvironment[$key]))
+    }
+    $envBlock = (($lines -join [string][char]0) + [char]0 + [char]0)
+
+    $childPid = [DshDeElevate.Native]::LaunchUnelevated([int]$shell[0].Id, $CommandLine, $WorkingDirectory, $envBlock)
+    if ($childPid -le 0) {
+        throw "借用非提升令牌启动失败（Win32 错误码 $([DshDeElevate.Native]::LastError)）。"
+    }
+    return [int]$childPid
 }
 
 # ---------------------------------------------------------------------------
@@ -2997,6 +3203,57 @@ function Select-KeepAliveEnabled {
     $hint = if ($default) { 'Y' } else { 'N' }
     $answer = Read-ConfirmKey -Prompt '  是否启用进程锁定？' -Default $hint
     return [pscustomobject]@{ Enabled = ($answer -eq 'Y'); Authoritative = $true }
+}
+
+function Select-AdminLaunch {
+    <#
+        决定这次 DSH 服务用什么权限跑，返回 Yes（要管理员权限）与
+        Authoritative（选择是否来自用户的明确意愿，只有它才写进 state.json）。
+
+          * -Admin / -NoAdmin 显式给出 -> 照办并记录；
+          * 交互控制台 -> 问一句，默认沿用上次的选择（state.json 的 runElevated）；
+          * 脚本/计划任务（-Yes 或非交互）且没给开关 -> 不问也不记录，
+            按当前窗口令牌原样继承，绝不中途重开窗口打断自动化。
+
+        Yes 的含义由当前窗口权限决定（调用方负责执行）：
+          窗口非管理员 + Yes -> 提权重开启动脚本；
+          窗口已是管理员 + 非 Yes -> DSH 服务改用普通权限（非提升令牌）启动。
+    #>
+    param(
+        [switch]$Admin,
+        [switch]$NoAdmin,
+        [switch]$Yes
+    )
+
+    $currentlyElevated = Test-IsElevated
+
+    if ($NoAdmin) { return [pscustomobject]@{ Yes = $false; Authoritative = $true } }
+    if ($Admin)   { return [pscustomobject]@{ Yes = $true;  Authoritative = $true } }
+
+    $default = $false
+    $state = Get-DshState
+    if ($state -and (Test-HasProperty $state 'runElevated')) { $default = [bool]$state.runElevated }
+
+    if ($Yes -or -not (Test-InteractiveConsole)) {
+        return [pscustomobject]@{ Yes = $currentlyElevated; Authoritative = $false }
+    }
+
+    Write-Host ''
+    Write-Host '  管理员权限' -ForegroundColor Cyan
+    Write-Host ''
+    if ($currentlyElevated) {
+        Write-Host '    当前窗口已是管理员权限。' -ForegroundColor DarkGray
+        Write-Host '    选 N 会以普通权限启动 DSH 服务（本窗口保持管理员）。' -ForegroundColor DarkGray
+    }
+    else {
+        Write-Host '    选 Y 会弹出 UAC 授权，并在新的管理员窗口里继续启动。' -ForegroundColor DarkGray
+        Write-Host '    注意：DSH 会话里执行的命令也会继承管理员权限，确有需要再选。' -ForegroundColor DarkGray
+    }
+    Write-Host ''
+
+    $hint = if ($default) { 'Y' } else { 'N' }
+    $answer = Read-ConfirmKey -Prompt '  是否以管理员权限启动 DSH？' -Default $hint
+    return [pscustomobject]@{ Yes = ($answer -eq 'Y'); Authoritative = $true }
 }
 
 function Test-ProcessAlive {
