@@ -163,7 +163,9 @@ function Show-Menu {
 
     $versionText = if ($version) { $version } else { '未安装' }
 
-    # 进程锁定：state.json 里的记忆值，显示的是下次启动会采用的默认选择。
+    # 进程锁定：state.json 里的记忆值，表示下次启动会默认采用的选项。
+    # 注意措辞是「默认启用」而不是「已启用」——它不是实时监视状态：
+    # 服务没被监视时这一行也会显示；按 Q 结束监视不会改变这个默认值。
     $keepAliveOn = ($snapshot.State -and
         (Test-HasProperty $snapshot.State 'keepAlive') -and
         ([bool]$snapshot.State.keepAlive))
@@ -178,7 +180,7 @@ function Show-Menu {
     Write-Host "    版本  $versionText" -ForegroundColor Gray
     Write-Host "    服务  $serviceText" -ForegroundColor Gray
     if ($keepAliveOn) {
-        Write-Host '    锁定  已启用（服务意外退出时自动拉起）' -ForegroundColor Gray
+        Write-Host '    锁定  默认启用（服务意外退出时自动拉起）' -ForegroundColor Gray
     }
     Write-Host "    目录  $homeText" -ForegroundColor Gray
 

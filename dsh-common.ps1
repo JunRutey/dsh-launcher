@@ -75,7 +75,7 @@ $script:DshLauncher = [pscustomobject]@{
     RecommendedHome = $script:RecommendedHome
 
     # 启动器自身的信息（与 DSH 版本无关）。
-    Version = '2.4.0'
+    Version = '2.4.1'
     # 历史列表记住多少个"以前用过的版本"供回退。每个只占一行 JSON，
     # 留 10 个足够覆盖一次不满意的大更新，又不至于把 state.json 撑大。
     # 注意：这里只记版本号，不保留每个版本的安装文件。本机只缓存紧邻
@@ -985,18 +985,26 @@ function Test-CancelKeyPressed {
     <#
         非阻塞地看一眼有没有按下取消键。
 
-        必须先用 Test-InteractiveConsole 判断：stdin 被重定向时
-        [Console]::KeyAvailable 会抛 InvalidOperationException，
-        而且按键永远不会到来。
+        必须用 $Host.UI.RawUI 而不是 [Console]：菜单按键（Read-MenuKey）
+        走的就是 RawUI 这套 API，在用户实际使用的控制台里实测可用；
+        [Console]::KeyAvailable / [Console]::ReadKey 在部分 pwsh + 终端组合下
+        读不到缓冲的按键（按键被吞，按 Q/C 毫无反应）。
+
+        也必须先用 Test-InteractiveConsole 判断：stdin 被重定向时
+        RawUI.KeyAvailable 会抛异常，而且按键永远不会到来。
     #>
     param([char]$Key = 'C')
 
     if (-not (Test-InteractiveConsole)) { return $false }
 
     try {
-        while ([Console]::KeyAvailable) {
-            $k = [Console]::ReadKey($true)
-            if ($k.Key -eq [ConsoleKey]$Key) { return $true }
+        while ($Host.UI.RawUI.KeyAvailable) {
+            $k = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
+            $ch = $k.Character
+            if ($ch -and -not [char]::IsControl($ch) -and
+                ([char]::ToUpperInvariant($ch) -eq [char]::ToUpperInvariant($Key))) {
+                return $true
+            }
         }
     }
     catch { return $false }
