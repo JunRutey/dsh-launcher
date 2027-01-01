@@ -75,7 +75,7 @@ $script:DshLauncher = [pscustomobject]@{
     RecommendedHome = $script:RecommendedHome
 
     # 启动器自身的信息（与 DSH 版本无关）。
-    Version = '2.3.0'
+    Version = '2.4.0'
     # 历史列表记住多少个"以前用过的版本"供回退。每个只占一行 JSON，
     # 留 10 个足够覆盖一次不满意的大更新，又不至于把 state.json 撑大。
     # 注意：这里只记版本号，不保留每个版本的安装文件。本机只缓存紧邻
@@ -4473,6 +4473,37 @@ function Test-SamePath {
     return ($A.TrimEnd('\') -ieq $B.TrimEnd('\'))
 }
 
+function Set-ShortcutElevatedFlag {
+    <#
+        给 .lnk 打上「以管理员身份运行」标志，返回 changed / already / failed。
+
+        WScript.Shell 的快捷方式对象不暴露这个属性，直接改 .lnk 头部的
+        LinkFlags（DWORD 在偏移 20 起，小端）：把偏移 21 字节的 0x20 位置 1
+        即 SLDF_RUNAS_USER（0x2000），对应资源管理器快捷方式属性 → 高级 →
+        「以管理员身份运行」复选框。
+
+        为什么默认启用：双击即弹一次 UAC、工具箱本身以管理员运行，之后的
+        「是否以管理员权限启动 DSH」Y/N 在同一个窗口里完成（Y=管理员服务，
+        N=普通权限服务），不会再单独拉出第二个提权窗口。
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($Path)
+        if ($bytes.Length -le 21) { return 'failed' }
+
+        $wanted = [byte]($bytes[21] -bor 0x20)
+        if ($bytes[21] -eq $wanted) { return 'already' }
+
+        $bytes[21] = $wanted
+        [System.IO.File]::WriteAllBytes($Path, $bytes)
+        return 'changed'
+    }
+    catch {
+        return 'failed'
+    }
+}
+
 function Ensure-DesktopShortcut {
     <#
         确保桌面上有一个指向本目录的快捷方式。每次启动都调用，可重复执行。
@@ -4499,11 +4530,18 @@ function Ensure-DesktopShortcut {
     if ([string]::IsNullOrWhiteSpace($lnkPath)) { return 'no-desktop' }
 
     # 已存在：确认指向对不对。指错了（目录被整体搬走过）就修正。
+    # 指向正确也不直接走：提权标志要保持在位（与“删了就补”同一哲学）。
     if (Test-Path $lnkPath) {
         try {
             $shell = New-Object -ComObject WScript.Shell
             $existing = $shell.CreateShortcut($lnkPath)
-            if (Test-SamePath $existing.TargetPath $target) { return 'exists' }
+            if (Test-SamePath $existing.TargetPath $target) {
+                $flag = Set-ShortcutElevatedFlag -Path $lnkPath
+                if ($flag -eq 'changed' -and -not $Quiet) {
+                    Write-Ok '桌面快捷方式已启用「以管理员身份运行」'
+                }
+                return 'exists'
+            }
         }
         catch { }
 
@@ -4515,6 +4553,7 @@ function Ensure-DesktopShortcut {
             $lnk.IconLocation = "$env:SystemRoot\System32\shell32.dll,13"
             $lnk.Description = Get-DesktopShortcutName
             $lnk.Save()
+            $null = Set-ShortcutElevatedFlag -Path $lnkPath
             if (-not $Quiet) { Write-Ok '桌面快捷方式指向已更新' }
             return 'fixed'
         }
@@ -4530,6 +4569,7 @@ function Ensure-DesktopShortcut {
         $lnk.IconLocation = "$env:SystemRoot\System32\shell32.dll,13"
         $lnk.Description = Get-DesktopShortcutName
         $lnk.Save()
+        $null = Set-ShortcutElevatedFlag -Path $lnkPath
 
         Save-DshStateExtra -Extra @{ shortcutCreated = $true }
         if (-not $Quiet) { Write-Ok "已在桌面创建快捷方式：$(Get-DesktopShortcutName)" }
