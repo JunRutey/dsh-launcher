@@ -18,6 +18,11 @@
 .PARAMETER NoRelocate
     不迁移到 文档\dsh-launcher，就地运行。仅用于开发调试。
 
+.PARAMETER Admin
+    以管理员权限打开工具箱。当前不是管理员令牌时，弹一次 UAC 授权，
+    在新的管理员窗口里继续。之后菜单里的启动/停止都以管理员令牌执行
+    （服务退出自动拉起也不再弹窗）。日常使用不需要管理员。
+
 .EXAMPLE
     .\dsh-launcher.ps1
 
@@ -31,12 +36,39 @@ param(
 
     [switch]$NoRelocate,
 
+    # 以管理员权限重启工具箱（见上面的 .PARAMETER Admin）。
+    [switch]$Admin,
+
     # 其余参数原样转发给子脚本，例如 start -NoBrowser / start -Port 3081。
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$Rest = @()
 )
 
 . (Join-Path $PSScriptRoot 'dsh-common.ps1')
+
+# -Admin 且当前未提权：以管理员身份重新运行本工具箱。提权做在启动器层面
+# 而不是只给 DSH 进程——普通权限的窗口无法停止提权的服务，stop-dsh.ps1
+# 和进程锁定的自动拉起都会因此失效；一次 UAC 后所有操作在同一令牌下。
+if ($Admin -and -not (Test-IsElevated)) {
+    Write-Step '以管理员身份启动工具箱'
+    $selfArgs = @('-ExecutionPolicy', 'Bypass', '-NoProfile', '-File', ('"{0}"' -f $PSCommandPath), '-Admin')
+    if ($Action) { $selfArgs += @('-Action', $Action) }
+    if ($NoRelocate) { $selfArgs += '-NoRelocate' }
+    foreach ($r in $Rest) { $selfArgs += ('"{0}"' -f $r) }
+
+    Write-Note '即将弹出 UAC 授权窗口，确认后在新窗口继续'
+    try {
+        Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList ($selfArgs -join ' ') -ErrorAction Stop | Out-Null
+    }
+    catch {
+        Write-Fail "未能以管理员身份启动（授权被取消或被策略禁止）：$($_.Exception.Message)"
+        if ($env:DSH_LAUNCHER_NO_PAUSE -ne '1') { Wait-AnyKey -Prompt '按任意键关闭此窗口…' }
+        exit 1
+    }
+    Write-Note '已请求管理员权限，后续输出见新窗口，本窗口可以关闭'
+    if ($env:DSH_LAUNCHER_NO_PAUSE -ne '1') { Wait-AnyKey -Prompt '按任意键关闭此窗口…' }
+    exit 0
+}
 
 $scriptDir = $PSScriptRoot
 

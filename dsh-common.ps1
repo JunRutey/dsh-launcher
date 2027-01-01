@@ -75,7 +75,7 @@ $script:DshLauncher = [pscustomobject]@{
     RecommendedHome = $script:RecommendedHome
 
     # 启动器自身的信息（与 DSH 版本无关）。
-    Version = '2.1.0'
+    Version = '2.2.0'
     # 历史列表记住多少个"以前用过的版本"供回退。每个只占一行 JSON，
     # 留 10 个足够覆盖一次不满意的大更新，又不至于把 state.json 撑大。
     # 注意：这里只记版本号，不保留每个版本的安装文件。本机只缓存紧邻
@@ -208,6 +208,18 @@ function Test-InteractiveConsole {
         计划任务、`|` 管道、IDE 输出窗口都可能触发这种情况。
     #>
     return (-not [Console]::IsInputRedirected)
+}
+
+function Test-IsElevated {
+    <#
+        当前进程是否以管理员（提升后的令牌）运行。
+
+        为什么不能用组员身份判断：UAC 下即使是 Administrators 组成员，
+        默认令牌也是「已过滤」的未提升令牌，必须检查令牌里的角色。
+    #>
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object System.Security.Principal.WindowsPrincipal($identity)
+    return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
 function Test-HasProperty {
@@ -2476,7 +2488,9 @@ function Stop-DshProcess {
         Stop-Process -Id $ProcessId -Force -ErrorAction Stop
     }
     catch {
-        throw "无法停止 PID $ProcessId：$($_.Exception.Message)"
+        # 服务以管理员身份运行时，普通权限的窗口拿不到它的终止句柄。
+        $hint = if (-not (Test-IsElevated)) { '（若该服务是以管理员身份启动的，请用管理员窗口运行 stop-dsh.ps1）' } else { '' }
+        throw "无法停止 PID $ProcessId：$($_.Exception.Message)$hint"
     }
 
     # 等进程真正消失。

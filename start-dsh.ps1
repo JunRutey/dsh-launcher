@@ -45,6 +45,11 @@
 .PARAMETER NoKeepAlive
     跳过进程锁定（也不再询问）。
 
+.PARAMETER Admin
+    以管理员权限启动。当前不是管理员令牌时，弹一次 UAC 授权，
+    然后在新的管理员窗口里继续启动（启动、停止、进程锁定的监视
+    都在同一令牌下）。日常使用不需要管理员。
+
 .PARAMETER Install
     强制重装当前记录的版本（修复用）。
 
@@ -77,6 +82,7 @@ param(
     [switch]$NoTls,
     [switch]$KeepAlive,
     [switch]$NoKeepAlive,
+    [switch]$Admin,
     [switch]$Install,
     [switch]$Yes,
     [int]$WaitSeconds = 90
@@ -86,6 +92,41 @@ param(
 
 if ($Port -le 0) { $Port = $script:DshLauncher.DefaultPort }
 if ([string]::IsNullOrWhiteSpace($Workspace)) { $Workspace = $script:DshLauncher.DefaultWorkspace }
+
+# ----- 管理员权限 ---------------------------------------------------------
+# -Admin 且当前未提权：以管理员身份重新运行本脚本。选整脚本提权而不是只给
+# node 进程提权，理由有三个：
+#   1. 只给 node 提权，每次启动和每次自动拉起都要单独弹一次 UAC；
+#   2. 普通权限的启动器无法停止提权的服务（拿不到终止句柄），stop-dsh.ps1
+#      会失效；
+#   3. 一次 UAC 之后，启动、停止、监视循环全部在同一令牌下，行为一致。
+if ($Admin -and -not (Test-IsElevated)) {
+    Write-Step '以管理员身份启动'
+    $selfArgs = @('-ExecutionPolicy', 'Bypass', '-NoProfile', '-File', ('"{0}"' -f $PSCommandPath))
+    foreach ($key in $PSCmdlet.MyInvocation.BoundParameters.Keys) {
+        $value = $PSCmdlet.MyInvocation.BoundParameters[$key]
+        # SwitchParameter 与 bool 都按开关处理；显式 -Admin:$false 之类会被过滤掉。
+        if ($value -is [System.Management.Automation.SwitchParameter] -or $value -is [bool]) {
+            if ($value) { $selfArgs += ('-' + $key) }
+        }
+        elseif ($null -ne $value) {
+            $selfArgs += @('-' + $key, ('"{0}"' -f $value))
+        }
+    }
+
+    Write-Note '即将弹出 UAC 授权窗口，确认后会在新的管理员窗口里继续启动'
+    try {
+        Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList ($selfArgs -join ' ') -ErrorAction Stop | Out-Null
+    }
+    catch {
+        Write-Fail "未能以管理员身份启动（授权被取消或被策略禁止）：$($_.Exception.Message)"
+        if ($env:DSH_LAUNCHER_NO_PAUSE -ne '1') { Wait-AnyKey -Prompt '按任意键关闭此窗口…' }
+        exit 1
+    }
+    Write-Note '已请求管理员权限，后续输出见新窗口，本窗口可以关闭'
+    if ($env:DSH_LAUNCHER_NO_PAUSE -ne '1') { Wait-AnyKey -Prompt '按任意键关闭此窗口…' }
+    exit 0
+}
 
 $exitCode = 0
 
